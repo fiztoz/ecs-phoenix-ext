@@ -315,6 +315,31 @@ func TestUITokenCookieExchange(t *testing.T) {
 	}
 }
 
+// The Secure attribute on the session cookie follows UICookieSecure.
+func TestUITokenCookieSecureFlag(t *testing.T) {
+	for _, secure := range []bool{true, false} {
+		s := newTestServer(t, goodSnapshot(), store.NewMem(), "test-ui-value")
+		s.deps.UICookieSecure = secure
+		rr := httptest.NewRecorder()
+		s.Handler().ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/?ui_token="+s.deps.UIToken, nil))
+		if rr.Code != http.StatusOK {
+			t.Fatalf("secure=%v: ui_token hand-off = %d, want 200", secure, rr.Code)
+		}
+		var session *http.Cookie
+		for _, c := range rr.Result().Cookies() {
+			if c.Name == "ecs_ui_session" {
+				session = c
+			}
+		}
+		if session == nil {
+			t.Fatalf("secure=%v: hand-off did not set the ecs_ui_session cookie", secure)
+		}
+		if session.Secure != secure {
+			t.Errorf("secure=%v: session cookie Secure = %v, want %v", secure, session.Secure, secure)
+		}
+	}
+}
+
 // With UI_TOKEN unset no cookie is ever issued — the UI is open.
 func TestUITokenCookieNotSetWhenOpen(t *testing.T) {
 	s := newTestServer(t, goodSnapshot(), store.NewMem(), "")
