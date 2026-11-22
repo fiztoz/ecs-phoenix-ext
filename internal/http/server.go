@@ -168,16 +168,16 @@ func (s *Server) securityHeaders(next http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
-// uiAuth guards dashboard/API/form routes when UI_TOKEN is configured.
+// uiAuth guards dashboard/API routes when UI_TOKEN is configured.
 // Health endpoints are deliberately NOT behind this guard: Phoenix HTTP
 // monitors hit them without a Bearer token.
 //
 // Credential hand-off: a valid Authorization: Bearer or ui_token parameter
 // (the form Phoenix's gated /frame redirect uses) is exchanged for a session
-// cookie, because the extension's own links and form posts cannot carry the
-// token forward. The iframe embedding Phoenix is same-host, so the cookie is
-// first-party; SameSite=Lax keeps cross-site top-level POSTs from replaying
-// it.
+// cookie, because the extension's own links and subsequent navigations cannot
+// carry the token forward. The iframe embedding Phoenix is same-host, so the
+// cookie is first-party; SameSite=Lax keeps cross-site top-level POSTs from
+// replaying it.
 func (s *Server) uiAuth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		want := s.deps.UIToken

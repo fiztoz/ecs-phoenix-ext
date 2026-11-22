@@ -177,7 +177,7 @@ no live-ECS smoke suite in this repo.
 | `DATABASE_ENGINE` | no | inferred | `mariadb` or `sqlite` |
 | `BASE_PATH` | no | `/storage` | Path prefix behind Ingress `/storage` |
 | `PUBLIC_URL` | no | — | Optional absolute URL for logs |
-| `UI_TOKEN` | no | empty | If set, dashboard/API require `Authorization: Bearer …` or a `ui_token` query/form parameter. A valid credential is exchanged for an HttpOnly `SameSite=Lax` session cookie (`ecs_ui_session`, scoped to `BASE_PATH`) so the extension's own links and form posts keep working — this is what makes the Phoenix iframe flow work end-to-end. Empty means the UI is open to anyone who can reach it. Health stays open either way |
+| `UI_TOKEN` | no | empty | If set, dashboard/API require `Authorization: Bearer …` or a `ui_token` query parameter. A valid credential is exchanged for an HttpOnly `SameSite=Lax` session cookie (`ecs_ui_session`, scoped to `BASE_PATH`) so the extension's own links and subsequent navigations keep working — this is what makes the Phoenix iframe flow work end-to-end. Empty means the UI is open to anyone who can reach it. Health stays open either way |
 | `UI_COOKIE_SECURE` | no | `false` | Set `Secure` on the `ecs_ui_session` cookie; enable behind TLS Ingress, leave false for plain-HTTP local dev |
 | `PHOENIX_IDENTITY_SECRET` | no | empty | HS256 secret (≥ 32 bytes) shared with the Phoenix extension gateway, used to verify `X-Phoenix-Identity` on `/api/v1` and `/mcp`. Empty refuses that header. See [Programmatic API and MCP](#programmatic-api-and-mcp) |
 | `PHOENIX_EXTENSION_ID` | no | `ecs-phoenix-ext` | The `aud` the gateway must sign for: this extension's id in Phoenix's catalog |

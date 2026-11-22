@@ -47,7 +47,6 @@ type Config struct {
 	// extension's id in Phoenix's extension catalog.
 	PhoenixExtensionID string `env:"PHOENIX_EXTENSION_ID" envDefault:"ecs-phoenix-ext"`
 	LogLevel           string `env:"LOG_LEVEL" envDefault:"info"`
-	BucketMapFile      string `env:"BUCKET_MAP_FILE"` // reserved; unused in v1 logic
 }
 
 // Load parses the environment and validates locked constraints.
