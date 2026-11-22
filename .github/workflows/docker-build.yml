@@ -4,6 +4,8 @@ on:
   push:
     branches: [main]
     tags: ["v*"]
+  pull_request:
+    branches: [main]
   workflow_dispatch:
 
 permissions:
@@ -17,6 +19,17 @@ jobs:
   test:
     name: Vet and test
     runs-on: ubuntu-latest
+    services:
+      mariadb:
+        image: mariadb:11
+        env:
+          MARIADB_ROOT_PASSWORD: root
+          MARIADB_DATABASE: ecs_usage
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="healthcheck.sh --connect --innodb_initialized"
+          --health-interval=5s --health-timeout=5s --health-retries=20
     steps:
       - name: Check out source
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -30,6 +43,8 @@ jobs:
         run: go vet ./...
 
       - name: Test
+        env:
+          TEST_MARIADB_DSN: root:root@tcp(127.0.0.1:3306)/ecs_usage
         run: CGO_ENABLED=0 go test ./...
 
   build:
