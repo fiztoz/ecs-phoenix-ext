@@ -149,6 +149,42 @@ func TestHealthReady(t *testing.T) {
 	}
 }
 
+// /health/ready is unauthenticated by design (Phoenix monitors hit it), so it
+// must never echo poller error text: those wrap transport errors that name the
+// internal ECS management host, its port and TLS diagnostics.
+func TestHealthReadyDoesNotLeakInternalDetail(t *testing.T) {
+	fail := goodSnapshot()
+	fail.PollOK = false
+	fail.LastError = `ecs: login: Get "https://internal-ecs.corp:4443/login": x509: certificate signed by unknown authority`
+
+	s := newTestServer(t, fail, store.NewMem(), "")
+	rr := httptest.NewRecorder()
+	s.Handler().ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/health/ready", nil))
+	if rr.Code != http.StatusServiceUnavailable {
+		t.Fatalf("ready after poll failure = %d, want 503", rr.Code)
+	}
+	body := rr.Body.String()
+	if body != "last poll failed" {
+		t.Errorf("ready body = %q, want %q", body, "last poll failed")
+	}
+	for _, banned := range []string{"internal-ecs.corp", "internal-ecs", "x509", "4443"} {
+		if strings.Contains(body, banned) {
+			t.Errorf("ready body leaks %q: %s", banned, body)
+		}
+	}
+
+	// The healthy path is unchanged.
+	s = newTestServer(t, goodSnapshot(), store.NewMem(), "")
+	rr = httptest.NewRecorder()
+	s.Handler().ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/health/ready", nil))
+	if rr.Code != http.StatusOK {
+		t.Fatalf("ready with good poll = %d, want 200", rr.Code)
+	}
+	if got := rr.Body.String(); got != "ok" {
+		t.Errorf("ready body = %q, want %q", got, "ok")
+	}
+}
+
 func TestHealthQuota(t *testing.T) {
 	over := goodSnapshot()
 	over.Buckets[0].ConfirmedOver = true

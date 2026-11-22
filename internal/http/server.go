@@ -255,12 +255,11 @@ func (s *Server) handleReady(w http.ResponseWriter, _ *http.Request) {
 		_, _ = w.Write([]byte("ok"))
 		return
 	}
+	// This endpoint is unauthenticated, so never echo LastError: it can wrap
+	// transport errors carrying the internal ECS host, port and TLS detail.
+	// The poller already logs the full error.
 	w.WriteHeader(http.StatusServiceUnavailable)
-	msg := "last poll failed"
-	if snap.LastError != "" {
-		msg = snap.LastError
-	}
-	_, _ = w.Write([]byte(msg))
+	_, _ = w.Write([]byte("last poll failed"))
 }
 
 func (s *Server) handleQuotaAll(w http.ResponseWriter, _ *http.Request) {
