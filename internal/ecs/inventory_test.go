@@ -286,3 +286,94 @@ func TestRealNamespaceXMLShape(t *testing.T) {
 		t.Errorf("default -1 must stay unset: %+v", m2)
 	}
 }
+
+// TestQuotaThresholdInvalidVsUnset distinguishes documented unset values
+// (0 / -1 / missing → quota off, HasBlock/HasNotify false) from present
+// positive thresholds that cannot be represented in int64 bytes: those
+// must fail the parse, not silently clear a quota (and thereby an alarm).
+func TestQuotaThresholdInvalidVsUnset(t *testing.T) {
+	const gib = 1024 * 1024 * 1024
+	cases := []struct {
+		name       string
+		block      string // raw GiB threshold; "" = field absent
+		notify     string
+		wantErr    bool
+		wantBlock  int64 // bytes; 0 = unset
+		wantNotify int64
+	}{
+		{name: "overflow block", block: "1e13", wantErr: true},
+		{name: "overflow notify", notify: "1e13", wantErr: true},
+		{name: "unset -1", block: "-1", notify: "-1"},
+		{name: "unset 0", block: "0", notify: "0"},
+		{name: "absent"},
+		{name: "normal", block: "128", notify: "1024", wantBlock: 128 * gib, wantNotify: 1024 * gib},
+	}
+	jf := func(k, v string) string {
+		if v == "" {
+			return ""
+		}
+		return `, "` + k + `": ` + v
+	}
+	xf := func(tag, v string) string {
+		if v == "" {
+			return ""
+		}
+		return "<" + tag + ">" + v + "</" + tag + ">"
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			bodies := []struct{ label, body, ct string }{
+				{"bucket JSON", `{"object_bucket":[{"name":"b1","namespace":"ns"` +
+					jf("block_size", tc.block) + jf("notification_size", tc.notify) + `}]}`, "application/json"},
+				{"bucket XML", `<object_buckets><object_bucket><name>b1</name><namespace>ns</namespace>` +
+					xf("block_size", tc.block) + xf("notification_size", tc.notify) + `</object_bucket></object_buckets>`, "application/xml"},
+				{"namespace JSON", `{"name":"ns","id":"ns"` +
+					jf("block_size", tc.block) + jf("notification_size", tc.notify) + `}`, "application/json"},
+				{"namespace XML", `<namespace><name>ns</name><id>ns</id>` +
+					xf("blockSize", tc.block) + xf("notificationSize", tc.notify) + `</namespace>`, "application/xml"},
+			}
+			for _, b := range bodies {
+				t.Run(b.label, func(t *testing.T) {
+					var hasBlock, hasNotify bool
+					var block, notify int64
+					if strings.HasPrefix(b.label, "bucket") {
+						metas, _, err := ParseBucketList([]byte(b.body), b.ct)
+						if tc.wantErr {
+							if err == nil {
+								t.Fatalf("want parse error for unrepresentable threshold, got metas %+v", metas)
+							}
+							return
+						}
+						if err != nil {
+							t.Fatalf("parse: %v", err)
+						}
+						if len(metas) != 1 {
+							t.Fatalf("metas = %d, want 1", len(metas))
+						}
+						hasBlock, hasNotify = metas[0].HasBlock, metas[0].HasNotify
+						block, notify = metas[0].BlockSize, metas[0].NotificationSize
+					} else {
+						m, err := ParseNamespaceMeta([]byte(b.body), b.ct)
+						if tc.wantErr {
+							if err == nil {
+								t.Fatalf("want parse error for unrepresentable threshold, got meta %+v", m)
+							}
+							return
+						}
+						if err != nil {
+							t.Fatalf("parse: %v", err)
+						}
+						hasBlock, hasNotify = m.HasBlock, m.HasNotify
+						block, notify = m.BlockSize, m.NotificationSize
+					}
+					if hasBlock != (tc.wantBlock > 0) || block != tc.wantBlock {
+						t.Errorf("block = %d/%v, want %d/%v", block, hasBlock, tc.wantBlock, tc.wantBlock > 0)
+					}
+					if hasNotify != (tc.wantNotify > 0) || notify != tc.wantNotify {
+						t.Errorf("notify = %d/%v, want %d/%v", notify, hasNotify, tc.wantNotify, tc.wantNotify > 0)
+					}
+				})
+			}
+		})
+	}
+}

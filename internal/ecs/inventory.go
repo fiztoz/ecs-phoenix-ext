@@ -83,16 +83,23 @@ type NamespaceMeta struct {
 const maxInventoryPages = 100
 
 // gibBytes normalizes an ECS GiB threshold to bytes. Non-positive values
-// (including the "-1" unset sentinel) report ok=false.
-func gibBytes(v float64) (int64, bool) {
+// (including the "-1" unset sentinel) report ok=false with a nil error:
+// documented unset → quota off. A present positive value that cannot be
+// represented as int64 bytes (overflow, NaN/Inf, rounds to zero) returns a
+// non-nil error so callers fail the parse instead of silently treating a
+// malformed threshold as quota-off.
+func gibBytes(v float64) (int64, bool, error) {
 	if v <= 0 {
-		return 0, false
+		return 0, false, nil
 	}
 	bv, err := ToBytes(v, "GiB")
-	if err != nil || bv <= 0 {
-		return 0, false
+	if err != nil {
+		return 0, false, fmt.Errorf("ecs: quota threshold %v GiB: %w", v, err)
 	}
-	return bv, true
+	if bv <= 0 {
+		return 0, false, fmt.Errorf("ecs: quota threshold %v GiB is not representable in whole bytes", v)
+	}
+	return bv, true, nil
 }
 
 // BucketMetas lists buckets in a namespace:
@@ -278,12 +285,20 @@ func bucketMetaFromMap(raw json.RawMessage) (BucketMeta, error) {
 	b.VPool = strField(m, "vpool", "vPool", "replication_group")
 	b.APIType = strField(m, "api_type", "apiType")
 	if v, ok := numField(m, "block_size", "blockSize"); ok {
-		if bv, ok := gibBytes(v); ok {
+		bv, ok, err := gibBytes(v)
+		if err != nil {
+			return BucketMeta{}, fmt.Errorf("ecs: bucket %q block_size: %w", b.Name, err)
+		}
+		if ok {
 			b.BlockSize, b.HasBlock = bv, true
 		}
 	}
 	if v, ok := numField(m, "notification_size", "notificationSize"); ok {
-		if bv, ok := gibBytes(v); ok {
+		bv, ok, err := gibBytes(v)
+		if err != nil {
+			return BucketMeta{}, fmt.Errorf("ecs: bucket %q notification_size: %w", b.Name, err)
+		}
+		if ok {
 			b.NotificationSize, b.HasNotify = bv, true
 		}
 	}
@@ -367,12 +382,20 @@ func ParseNamespaceMeta(body []byte, contentType string) (*NamespaceMeta, error)
 		out.DefaultBucketBlock, out.HasDefaultBucketBlock = int64(v), true
 	}
 	if v, ok := numField(m, "block_size", "blockSize"); ok {
-		if bv, ok := gibBytes(v); ok {
+		bv, ok, err := gibBytes(v)
+		if err != nil {
+			return nil, fmt.Errorf("ecs: namespace %q block_size: %w", out.Name, err)
+		}
+		if ok {
 			out.BlockSize, out.HasBlock = bv, true
 		}
 	}
 	if v, ok := numField(m, "notification_size", "notificationSize"); ok {
-		if bv, ok := gibBytes(v); ok {
+		bv, ok, err := gibBytes(v)
+		if err != nil {
+			return nil, fmt.Errorf("ecs: namespace %q notification_size: %w", out.Name, err)
+		}
+		if ok {
 			out.NotificationSize, out.HasNotify = bv, true
 		}
 	}
@@ -427,12 +450,20 @@ func parseBucketListXML(body []byte) ([]BucketMeta, string, error) {
 		m := BucketMeta{Name: strings.TrimSpace(r.Name), Namespace: strings.TrimSpace(r.Namespace),
 			Owner: strings.TrimSpace(r.Owner), VPool: strings.TrimSpace(r.VPool), APIType: strings.TrimSpace(r.APIType)}
 		if v, err := parseFloat(strings.TrimSpace(r.BlockSize)); err == nil {
-			if bv, ok := gibBytes(v); ok {
+			bv, ok, err := gibBytes(v)
+			if err != nil {
+				return nil, "", fmt.Errorf("ecs: bucket %q block_size: %w", m.Name, err)
+			}
+			if ok {
 				m.BlockSize, m.HasBlock = bv, true
 			}
 		}
 		if v, err := parseFloat(strings.TrimSpace(r.NotificationSize)); err == nil {
-			if bv, ok := gibBytes(v); ok {
+			bv, ok, err := gibBytes(v)
+			if err != nil {
+				return nil, "", fmt.Errorf("ecs: bucket %q notification_size: %w", m.Name, err)
+			}
+			if ok {
 				m.NotificationSize, m.HasNotify = bv, true
 			}
 		}
@@ -457,7 +488,11 @@ func parseNamespaceMetaXML(body []byte) (*NamespaceMeta, error) {
 			continue
 		}
 		if v, err := parseFloat(s); err == nil {
-			if bv, ok := gibBytes(v); ok {
+			bv, ok, err := gibBytes(v)
+			if err != nil {
+				return nil, fmt.Errorf("ecs: namespace %q blockSize: %w", out.Name, err)
+			}
+			if ok {
 				out.BlockSize, out.HasBlock = bv, true
 				break
 			}
@@ -468,7 +503,11 @@ func parseNamespaceMetaXML(body []byte) (*NamespaceMeta, error) {
 			continue
 		}
 		if v, err := parseFloat(s); err == nil {
-			if bv, ok := gibBytes(v); ok {
+			bv, ok, err := gibBytes(v)
+			if err != nil {
+				return nil, fmt.Errorf("ecs: namespace %q notificationSize: %w", out.Name, err)
+			}
+			if ok {
 				out.NotificationSize, out.HasNotify = bv, true
 				break
 			}
