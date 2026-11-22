@@ -126,6 +126,19 @@ func schemaVersion(t *testing.T, db *sql.DB) int {
 	return version
 }
 
+// stageVersion5 builds the pre-006 schema the way the old code did: whole
+// files plus separate version INSERTs, through 005.
+func stageVersion5(t *testing.T, db *sql.DB) {
+	t.Helper()
+	stageVersions(t, db, 4)
+	execMigrationFile(t, db, "migrations/005_activity.up.sql")
+	if _, err := db.ExecContext(context.Background(),
+		`INSERT INTO ext_ecs_usage_schema_migrations (version, applied_at) VALUES (?, ?)`,
+		5, time.Now().UTC()); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestMigrateUpgradesVersion4DatabaseInPlace(t *testing.T) {
 	for _, eng := range migrateEngines(t) {
 		t.Run(eng.name, func(t *testing.T) {
@@ -152,8 +165,8 @@ VALUES ('prod-ns', 'legacy-bkt', 2048, 12, 0, ?, ?, 0, 0, 0, 0)`,
 			if err := st.Migrate(ctx); err != nil {
 				t.Fatalf("migrate v4 -> latest: %v", err)
 			}
-			if version := schemaVersion(t, db); version != 5 {
-				t.Fatalf("schema version = %d, want 5", version)
+			if version := schemaVersion(t, db); version != 6 {
+				t.Fatalf("schema version = %d, want 6", version)
 			}
 			if !hasColumn(t, db, eng.engine, "ext_ecs_usage_state", "mpu_parts") {
 				t.Fatal("migration 005 did not add mpu_parts to the existing state table")
@@ -241,6 +254,11 @@ func TestMigrateRecoversInterruptedMigration(t *testing.T) {
 					// The DROP landed but version 2 was never recorded.
 					execMigrationFile(t, db, "migrations/002_drop_sample_time.up.sql")
 				}},
+				{name: "006-ddl-applied", stage: func(t *testing.T, db *sql.DB) {
+					stageVersion5(t, db)
+					// 006's ADD COLUMN landed; the version INSERT never ran.
+					execMigrationFile(t, db, "migrations/006_baseline_at.up.sql")
+				}},
 			}
 			for _, sc := range scenarios {
 				t.Run(sc.name, func(t *testing.T) {
@@ -251,8 +269,8 @@ func TestMigrateRecoversInterruptedMigration(t *testing.T) {
 					if err := st.Migrate(ctx); err != nil {
 						t.Fatalf("recover interrupted migration: %v", err)
 					}
-					if version := schemaVersion(t, db); version != 5 {
-						t.Fatalf("schema version after recovery = %d, want 5", version)
+					if version := schemaVersion(t, db); version != 6 {
+						t.Fatalf("schema version after recovery = %d, want 6", version)
 					}
 					if !hasColumn(t, db, eng.engine, "ext_ecs_usage_state", "mpu_parts") {
 						t.Fatal("recovery did not complete migration 005 (mpu_parts missing)")
@@ -280,4 +298,78 @@ func hasColumn(t *testing.T, db *sql.DB, engine, table, column string) bool {
 		t.Fatal(err)
 	}
 	return exists
+}
+
+// TestMigrateUpgradesVersion5DatabaseInPlace proves 006 upgrades a deployed
+// v5 database: the legacy row gains a NULL baseline_at (no recorded
+// baseline), and new writes round-trip a held baseline instant older than
+// PolledAt.
+func TestMigrateUpgradesVersion5DatabaseInPlace(t *testing.T) {
+	for _, eng := range migrateEngines(t) {
+		t.Run(eng.name, func(t *testing.T) {
+			ctx := context.Background()
+			st, db := eng.open(t)
+
+			stageVersion5(t, db)
+			// A row written by the pre-006 code: no baseline_at column existed.
+			oldPolled := time.Date(2026, 10, 5, 9, 0, 0, 0, time.UTC)
+			if _, err := db.ExecContext(ctx, `
+INSERT INTO ext_ecs_usage_state
+  (namespace, bucket, used_bytes, objects, mpu_bytes, mpu_parts, uptodate_till,
+   polled_at, over_streak, confirmed_over, block_known, notify_known)
+VALUES ('prod-ns', 'legacy-bkt', 2048, 12, 0, 0, ?, ?, 0, 0, 0, 0)`,
+				oldPolled, oldPolled); err != nil {
+				t.Fatalf("seed legacy row: %v", err)
+			}
+			if hasColumn(t, db, eng.engine, "ext_ecs_usage_state", "baseline_at") {
+				t.Fatal("setup: the v5 schema must not have baseline_at yet")
+			}
+
+			if err := st.Migrate(ctx); err != nil {
+				t.Fatalf("migrate v5 -> latest: %v", err)
+			}
+			if version := schemaVersion(t, db); version != 6 {
+				t.Fatalf("schema version = %d, want 6", version)
+			}
+			if !hasColumn(t, db, eng.engine, "ext_ecs_usage_state", "baseline_at") {
+				t.Fatal("migration 006 did not add baseline_at to the existing state table")
+			}
+			rows, err := st.States(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(rows) != 1 || rows[0].Bucket != "legacy-bkt" {
+				t.Fatalf("legacy row did not survive the upgrade: %+v", rows)
+			}
+			if rows[0].BaselineAt != nil {
+				t.Fatalf("legacy baseline_at = %v, want NULL (no recorded baseline)", rows[0].BaselineAt)
+			}
+
+			// New writes carry the held baseline instant, older than PolledAt.
+			held := oldPolled.Add(-30 * time.Minute)
+			if err := st.ReplaceObservation(ctx, Observation{
+				Namespace: "prod-ns",
+				NamespaceState: NamespaceState{
+					Namespace: "prod-ns", UsedBytes: 4096, Objects: 20, PolledAt: oldPolled.Add(time.Hour),
+				},
+				Buckets: []StateRow{{
+					Namespace: "prod-ns", Bucket: "legacy-bkt", UsedBytes: 4096, Objects: 20,
+					PolledAt: oldPolled.Add(time.Hour), BaselineAt: &held,
+				}},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			rows, err = st.States(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(rows) != 1 || rows[0].BaselineAt == nil || !rows[0].BaselineAt.Equal(held) {
+				t.Fatalf("baseline_at after upgrade = %+v, want %v", rows, held)
+			}
+			// Idempotent: a second start changes nothing.
+			if err := st.Migrate(ctx); err != nil {
+				t.Fatalf("second migrate: %v", err)
+			}
+		})
+	}
 }

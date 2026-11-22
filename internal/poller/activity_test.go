@@ -2,10 +2,16 @@ package poller
 
 import (
 	"context"
+	"database/sql"
 	"errors"
+	"os"
+	"strconv"
 	"testing"
 	"time"
 
+	"github.com/go-sql-driver/mysql"
+
+	ecsphoenixext "github.com/fiztoz/ecs-phoenix-ext"
 	"github.com/fiztoz/ecs-phoenix-ext/internal/ecs"
 	"github.com/fiztoz/ecs-phoenix-ext/internal/store"
 )
@@ -460,6 +466,164 @@ func TestActivityBaselineSurvivesRestart(t *testing.T) {
 	}
 	if a.MPUPartsDelta != -2 {
 		t.Errorf("mpu delta = %+d, want -2 (the upload completed)", a.MPUPartsDelta)
+	}
+}
+
+// namedStore pairs a store with its leg name for multi-engine tests.
+type namedStore struct {
+	name string
+	st   store.Store
+}
+
+// baselineRestartStores returns the stores the restart legs run against:
+// mem and SQLite always, MariaDB when TEST_MARIADB_DSN points at a
+// disposable server.
+func baselineRestartStores(t *testing.T) []namedStore {
+	t.Helper()
+	out := []namedStore{
+		{name: "mem", st: store.NewMem()},
+		{name: "sqlite", st: openPollerSQLite(t)},
+	}
+	dsn := os.Getenv("TEST_MARIADB_DSN")
+	if dsn == "" {
+		t.Log("TEST_MARIADB_DSN unset; MariaDB restart leg skipped")
+		return out
+	}
+	return append(out, namedStore{name: "mariadb", st: openPollerMaria(t, dsn)})
+}
+
+// openPollerMaria gives the test its own database so it never collides with
+// the shared schema other tests use. The database is dropped on cleanup.
+func openPollerMaria(t *testing.T, dsn string) *store.MariaDB {
+	t.Helper()
+	ctx := context.Background()
+	cfg, err := mysql.ParseDSN(dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	boot, err := sql.Open("mysql", cfg.FormatDSN())
+	if err != nil {
+		t.Fatal(err)
+	}
+	dbName := "ecs_poller_" + strconv.FormatInt(time.Now().UTC().UnixNano(), 36)
+	if _, err := boot.ExecContext(ctx, "CREATE DATABASE `"+dbName+"`"); err != nil {
+		_ = boot.Close()
+		t.Fatal(err)
+	}
+	cfg.DBName = dbName
+	s, err := store.OpenMariaDB(cfg.FormatDSN(), ecsphoenixext.Migrations)
+	if err != nil {
+		_, _ = boot.ExecContext(ctx, "DROP DATABASE `"+dbName+"`")
+		_ = boot.Close()
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = s.Close()
+		if _, err := boot.ExecContext(ctx, "DROP DATABASE `"+dbName+"`"); err != nil {
+			t.Errorf("drop test database %s: %v", dbName, err)
+		}
+		_ = boot.Close()
+	})
+	if err := s.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
+
+// TestHeldBaselineSurvivesRestart proves a run of quiet (unrefreshed,
+// unchanged) polls keeps the baseline at the first observation even across a
+// restart: the next movement must be rated over the whole quiet stretch, not
+// the short interval since the last poll.
+func TestHeldBaselineSurvivesRestart(t *testing.T) {
+	for _, ns := range baselineRestartStores(t) {
+		t.Run(ns.name, func(t *testing.T) {
+			ctx := context.Background()
+			c := &clock{t: time.Date(2026, 10, 5, 10, 0, 0, 0, time.UTC)}
+			stale := c.t.Add(-time.Minute)
+			quiet := billingAt(stale, bkt("bkt", 1024, 100, 0, stale))
+			p := newActivityPoller(t, &scriptedSource{payloads: []*ecs.BillingPayload{quiet}}, ns.st, c)
+			p.PollOnce(ctx) // baseline adopted at 10:00
+
+			// Three quiet polls: identical values and uptodate_till, so the
+			// baseline is held at 10:00 while PolledAt advances to 10:45.
+			for i := 0; i < 3; i++ {
+				c.advance(15 * time.Minute)
+				p.PollOnce(ctx)
+			}
+			rows, err := ns.st.States(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(rows) != 1 {
+				t.Fatalf("state rows = %d, want 1", len(rows))
+			}
+			if !rows[0].PolledAt.Equal(c.t) {
+				t.Fatalf("PolledAt = %v, want the last poll %v", rows[0].PolledAt, c.t)
+			}
+			if rows[0].BaselineAt == nil || !rows[0].BaselineAt.Equal(c.t.Add(-45*time.Minute)) {
+				t.Fatalf("held baseline not persisted: BaselineAt = %v, want 10:00", rows[0].BaselineAt)
+			}
+
+			// Restart at 11:00; metering finally advances with 60 new objects.
+			c.advance(15 * time.Minute)
+			moved := c.t.Add(-time.Minute)
+			restarted := &scriptedSource{payloads: []*ecs.BillingPayload{
+				billingAt(moved, bkt("bkt", 1024, 160, 0, moved)),
+			}}
+			p2 := newActivityPoller(t, restarted, ns.st, c)
+			p2.PollOnce(ctx)
+			a := onlyBucket(t, p2).Activity
+			if !a.Known || !a.Changed || !a.MeteringRefreshed {
+				t.Fatalf("restart lost the held baseline: %+v", a)
+			}
+			if a.WindowSeconds != 3600 {
+				t.Errorf("window after restart = %vs, want 3600 (the whole quiet stretch, not the last 15m)", a.WindowSeconds)
+			}
+			if a.ObjectsPerHour != 60 {
+				t.Errorf("objects/h = %v, want 60 (60 objects over the full hour)", a.ObjectsPerHour)
+			}
+		})
+	}
+}
+
+// TestLegacyRowWithoutBaselineAtFallsBackToPolledAt covers rows written
+// before 006: no baseline_at was recorded, so the seeder must fall back to
+// PolledAt instead of refusing to diff.
+func TestLegacyRowWithoutBaselineAtFallsBackToPolledAt(t *testing.T) {
+	for _, ns := range baselineRestartStores(t) {
+		t.Run(ns.name, func(t *testing.T) {
+			ctx := context.Background()
+			c := &clock{t: time.Date(2026, 10, 5, 10, 0, 0, 0, time.UTC)}
+			polled := c.t.Add(-15 * time.Minute)
+			ut := polled.Add(-time.Minute)
+			if err := ns.st.ReplaceObservation(ctx, store.Observation{
+				Namespace:      "prod-ns",
+				NamespaceState: store.NamespaceState{Namespace: "prod-ns", UsedBytes: 1024, Objects: 100, PolledAt: polled},
+				Buckets: []store.StateRow{{
+					Namespace: "prod-ns", Bucket: "bkt", UsedBytes: 1024, Objects: 100,
+					UptodateTill: &ut, PolledAt: polled, // BaselineAt nil: legacy row
+				}},
+			}); err != nil {
+				t.Fatal(err)
+			}
+
+			moved := c.t.Add(-time.Minute)
+			src := &scriptedSource{payloads: []*ecs.BillingPayload{
+				billingAt(moved, bkt("bkt", 2048, 130, 0, moved)),
+			}}
+			p := newActivityPoller(t, src, ns.st, c)
+			p.PollOnce(ctx)
+			a := onlyBucket(t, p).Activity
+			if !a.Known || !a.Changed {
+				t.Fatalf("legacy row lost the baseline: %+v", a)
+			}
+			if a.WindowSeconds != 900 {
+				t.Errorf("window = %vs, want 900 (fallback to PolledAt)", a.WindowSeconds)
+			}
+			if a.ObjectsDelta != 30 {
+				t.Errorf("objects delta = %+d, want +30", a.ObjectsDelta)
+			}
+		})
 	}
 }
 

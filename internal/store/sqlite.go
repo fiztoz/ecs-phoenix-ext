@@ -54,9 +54,9 @@ func (s *SQLite) Migrate(ctx context.Context) error {
 const upsertStateSQLite = `
 INSERT INTO ext_ecs_usage_state
   (namespace, bucket, used_bytes, objects, mpu_bytes, mpu_parts, uptodate_till,
-   polled_at, over_streak, confirmed_over, last_error,
+   polled_at, baseline_at, over_streak, confirmed_over, last_error,
    block_bytes, block_known, notify_bytes, notify_known)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(namespace, bucket) DO UPDATE SET
   used_bytes = excluded.used_bytes,
   objects = excluded.objects,
@@ -64,6 +64,7 @@ ON CONFLICT(namespace, bucket) DO UPDATE SET
   mpu_parts = excluded.mpu_parts,
   uptodate_till = excluded.uptodate_till,
   polled_at = excluded.polled_at,
+  baseline_at = excluded.baseline_at,
   over_streak = excluded.over_streak,
   confirmed_over = excluded.confirmed_over,
   last_error = excluded.last_error,

@@ -63,6 +63,7 @@ func Migrate(ctx context.Context, db *sql.DB, migrations fs.FS, engine string) e
 		{3, "migrations/003_namespace_quota.up.sql"},
 		{4, "migrations/004_observation_state.up.sql"},
 		{5, "migrations/005_activity.up.sql"},
+		{6, "migrations/006_baseline_at.up.sql"},
 	}
 	for _, m := range all {
 		if current >= m.version {

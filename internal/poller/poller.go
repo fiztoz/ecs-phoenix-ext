@@ -203,9 +203,17 @@ func (p *Poller) seedFromState(rows []store.StateRow, ns []store.NamespaceState)
 			b.UptodateTill = *r.UptodateTill
 		}
 		// The durable observation is also the activity baseline, so the first
-		// poll after a restart still diffs against real previous values.
+		// poll after a restart still diffs against real previous values. A
+		// quiet poll holds an older baseline than the latest observation;
+		// BaselineAt restores that held instant so the next movement is rated
+		// over the whole quiet stretch. Legacy rows (NULL) fall back to
+		// PolledAt.
+		baseAt := r.PolledAt
+		if r.BaselineAt != nil {
+			baseAt = *r.BaselineAt
+		}
 		p.baselines[r.Bucket] = baseline{
-			at:        r.PolledAt,
+			at:        baseAt,
 			objects:   r.Objects,
 			usedBytes: r.UsedBytes,
 			mpuParts:  r.MPUParts,
@@ -433,6 +441,10 @@ func (p *Poller) pollOnce(ctx context.Context) {
 	rows := make([]store.StateRow, 0, len(buckets))
 	for _, bs := range buckets {
 		uptodate := bs.UptodateTill.UTC()
+		// Persist the chosen baseline's own timestamp: on quiet polls it is
+		// the held older instant, not now, so a restart keeps rating the next
+		// movement over the whole quiet stretch.
+		baseAt := newBases[bs.Name].at
 		rows = append(rows, store.StateRow{
 			Namespace:     p.namespace,
 			Bucket:        bs.Name,
@@ -442,6 +454,7 @@ func (p *Poller) pollOnce(ctx context.Context) {
 			MPUParts:      bs.MPUParts,
 			UptodateTill:  &uptodate,
 			PolledAt:      now,
+			BaselineAt:    &baseAt,
 			OverStreak:    bs.OverStreak,
 			ConfirmedOver: bs.ConfirmedOver,
 			Block:         store.Observed(bs.BlockKnown, bs.BlockSize),

@@ -54,9 +54,9 @@ func (m *MariaDB) Migrate(ctx context.Context) error {
 const upsertStateMaria = `
 INSERT INTO ext_ecs_usage_state
   (namespace, bucket, used_bytes, objects, mpu_bytes, mpu_parts, uptodate_till,
-   polled_at, over_streak, confirmed_over, last_error,
+   polled_at, baseline_at, over_streak, confirmed_over, last_error,
    block_bytes, block_known, notify_bytes, notify_known)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON DUPLICATE KEY UPDATE
   used_bytes = VALUES(used_bytes),
   objects = VALUES(objects),
@@ -64,6 +64,7 @@ ON DUPLICATE KEY UPDATE
   mpu_parts = VALUES(mpu_parts),
   uptodate_till = VALUES(uptodate_till),
   polled_at = VALUES(polled_at),
+  baseline_at = VALUES(baseline_at),
   over_streak = VALUES(over_streak),
   confirmed_over = VALUES(confirmed_over),
   last_error = VALUES(last_error),
@@ -96,7 +97,7 @@ func (m *MariaDB) ReplaceObservation(ctx context.Context, obs Observation) error
 
 const selectStates = `
 SELECT namespace, bucket, used_bytes, objects, mpu_bytes, mpu_parts, uptodate_till,
-       polled_at, over_streak, confirmed_over, COALESCE(last_error, ''),
+       polled_at, baseline_at, over_streak, confirmed_over, COALESCE(last_error, ''),
        block_bytes, block_known, notify_bytes, notify_known
 FROM ext_ecs_usage_state`
 
@@ -153,11 +154,11 @@ func queryStates(ctx context.Context, db *sql.DB) ([]StateRow, error) {
 	var out []StateRow
 	for rows.Next() {
 		var r StateRow
-		var uptodate, polled any
+		var uptodate, polled, baselineAt any
 		var confirmed any
 		var blockBytes, blockKnown, notifyBytes, notifyKnown any
 		if err := rows.Scan(&r.Namespace, &r.Bucket, &r.UsedBytes, &r.Objects, &r.MPUBytes, &r.MPUParts,
-			&uptodate, &polled, &r.OverStreak, &confirmed, &r.LastError,
+			&uptodate, &polled, &baselineAt, &r.OverStreak, &confirmed, &r.LastError,
 			&blockBytes, &blockKnown, &notifyBytes, &notifyKnown); err != nil {
 			return nil, fmt.Errorf("store: scan state: %w", err)
 		}
@@ -180,6 +181,9 @@ func queryStates(ctx context.Context, db *sql.DB) ([]StateRow, error) {
 		}
 		if pt != nil {
 			r.PolledAt = *pt
+		}
+		if r.BaselineAt, err = scanTime(baselineAt); err != nil {
+			return nil, err
 		}
 		out = append(out, r)
 	}
