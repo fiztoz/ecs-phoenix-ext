@@ -500,6 +500,74 @@ func TestActivityWindowConfigBoundsTheLookback(t *testing.T) {
 	}
 }
 
+// hasActivityHour reports whether an hourly row exists for exactly this hour.
+func hasActivityHour(rows []store.ActivityHour, hour time.Time) bool {
+	for _, r := range rows {
+		if r.HourBucket.Equal(hour) {
+			return true
+		}
+	}
+	return false
+}
+
+// TestPruneKeepsTheBoundaryHourTheLookbackStillReads pins the prune cutoff to
+// the same hour boundary as the lookback. The rolling window starts at
+// HourBucket(now-window), so with ECS_ACTIVITY_RETENTION == ECS_ACTIVITY_WINDOW
+// (config permits equality) an unrounded cutoff of now-retention deletes the
+// boundary hour that the next lookback still reads, undercounting
+// BusyHours/ObservedHours. The clock starts off the hour on purpose: an
+// hour-aligned poll cannot tell the two cutoffs apart.
+func TestPruneKeepsTheBoundaryHourTheLookbackStillReads(t *testing.T) {
+	c := &clock{t: time.Date(2026, 10, 5, 9, 15, 0, 0, time.UTC)}
+	mem := store.NewMem()
+
+	// 09:15 (baseline), 09:30 (delta in the 09:00 hour), then 10:15 and 10:45
+	// (deltas in the 10:00 hour). Counters grow every poll and metering
+	// refreshes, so each poll after the first records a measured hour.
+	var payloads []*ecs.BillingPayload
+	for i, at := range []time.Time{
+		c.t,
+		c.t.Add(15 * time.Minute),
+		c.t.Add(time.Hour),
+		c.t.Add(90 * time.Minute),
+	} {
+		uptodate := at.Add(-time.Minute)
+		payloads = append(payloads, billingAt(uptodate,
+			bkt("bkt", 1024*int64(i+1), 100+int64(i)*10, 0, uptodate)))
+	}
+	p := newActivityPoller(t, &scriptedSource{payloads: payloads}, mem, c)
+	// Retention equal to the window is the case an unrounded cutoff breaks.
+	p.SetActivityWindow(time.Hour, time.Hour)
+
+	hour0900 := time.Date(2026, 10, 5, 9, 0, 0, 0, time.UTC)
+
+	p.PollOnce(context.Background()) // 09:15: first observation, baseline only
+	c.advance(15 * time.Minute)
+	p.PollOnce(context.Background()) // 09:30: writes the 09:00 hour row
+
+	c.advance(45 * time.Minute) // 10:15
+	p.PollOnce(context.Background())
+	// This poll prunes with now-retention = 09:15. Rounded to the hour (09:00)
+	// the 09:00 row survives; unrounded it is deleted.
+	if rows := activityRows(t, mem); !hasActivityHour(rows, hour0900) {
+		t.Fatalf("prune dropped the 09:00 hour the lookback still reads: %+v", rows)
+	}
+
+	c.advance(30 * time.Minute) // 10:45: lookback starts at HourBucket(09:45) = 09:00
+	p.PollOnce(context.Background())
+	a := onlyBucket(t, p).Activity
+	if a.ObservedHours != 2 {
+		t.Fatalf("observed hours = %d, want 2 (09:00 and 10:00) at window == retention: %+v",
+			a.ObservedHours, a)
+	}
+	if a.BusyHours != 2 {
+		t.Fatalf("busy hours = %d, want 2: %+v", a.BusyHours, a)
+	}
+	if rows := activityRows(t, mem); !hasActivityHour(rows, hour0900) {
+		t.Fatalf("the 09:00 hour must survive every prune at window == retention: %+v", rows)
+	}
+}
+
 func TestSubHourActivityWindowFallsBackToDefault(t *testing.T) {
 	mem := store.NewMem()
 	p := New(context.Background(), &scriptedSource{}, mem, "prod-ns", 15*time.Minute, quietLog())

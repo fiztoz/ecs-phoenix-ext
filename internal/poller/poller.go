@@ -601,7 +601,11 @@ func (p *Poller) recordActivity(ctx context.Context, deltas []store.ActivityDelt
 			buckets[i].Activity.Hot = isHot(s.BusyHours, s.ObservedHours)
 		}
 	}
-	if n, perr := p.store.PruneActivity(ctx, now.Add(-retention)); perr != nil {
+	// Aligned to the same hour boundary as the lookback above. An unrounded
+	// cutoff would delete the boundary hour that the lookback still reads
+	// whenever retention is close to the window (config allows them equal),
+	// silently undercounting BusyHours/ObservedHours.
+	if n, perr := p.store.PruneActivity(ctx, store.HourBucket(now.Add(-retention))); perr != nil {
 		p.log.Warn("poller: activity prune failed", "err", perr)
 	} else if n > 0 {
 		p.log.Info("poller: pruned activity history", "rows", n)
