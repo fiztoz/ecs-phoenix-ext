@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 )
 
@@ -372,9 +373,9 @@ func numField(m map[string]json.RawMessage, keys ...string) (float64, bool, erro
 			if s == "" {
 				continue
 			}
-			var f float64
-			if _, err := fmt.Sscanf(s, "%g", &f); err != nil {
-				return 0, false, fmt.Errorf("value %q is not a number", s)
+			f, err := strconv.ParseFloat(s, 64)
+			if err != nil {
+				return 0, false, err
 			}
 			return f, true, nil
 		}
@@ -478,7 +479,7 @@ func parseBucketListXML(body []byte) ([]BucketMeta, string, error) {
 		m := BucketMeta{Name: strings.TrimSpace(r.Name), Namespace: strings.TrimSpace(r.Namespace),
 			Owner: strings.TrimSpace(r.Owner), VPool: strings.TrimSpace(r.VPool), APIType: strings.TrimSpace(r.APIType)}
 		if s := strings.TrimSpace(r.BlockSize); s != "" {
-			v, err := parseFloat(s)
+			v, err := strconv.ParseFloat(s, 64)
 			if err != nil {
 				return nil, "", fmt.Errorf("ecs: bucket %q block_size: %w", m.Name, err)
 			}
@@ -491,7 +492,7 @@ func parseBucketListXML(body []byte) ([]BucketMeta, string, error) {
 			}
 		}
 		if s := strings.TrimSpace(r.NotificationSize); s != "" {
-			v, err := parseFloat(s)
+			v, err := strconv.ParseFloat(s, 64)
 			if err != nil {
 				return nil, "", fmt.Errorf("ecs: bucket %q notification_size: %w", m.Name, err)
 			}
@@ -515,7 +516,7 @@ func parseNamespaceMetaXML(body []byte) (*NamespaceMeta, error) {
 	}
 	out := &NamespaceMeta{Name: strings.TrimSpace(n.Name), ID: strings.TrimSpace(n.ID)}
 	if s := strings.TrimSpace(n.DefaultBlock); s != "" {
-		v, err := parseFloat(s)
+		v, err := strconv.ParseFloat(s, 64)
 		if err != nil {
 			return nil, fmt.Errorf("ecs: namespace %q default_bucket_block_size: %w", out.Name, err)
 		}
@@ -527,7 +528,7 @@ func parseNamespaceMetaXML(body []byte) (*NamespaceMeta, error) {
 		if s == "" {
 			continue
 		}
-		v, err := parseFloat(s)
+		v, err := strconv.ParseFloat(s, 64)
 		if err != nil {
 			return nil, fmt.Errorf("ecs: namespace %q blockSize: %w", out.Name, err)
 		}
@@ -544,7 +545,7 @@ func parseNamespaceMetaXML(body []byte) (*NamespaceMeta, error) {
 		if s == "" {
 			continue
 		}
-		v, err := parseFloat(s)
+		v, err := strconv.ParseFloat(s, 64)
 		if err != nil {
 			return nil, fmt.Errorf("ecs: namespace %q notificationSize: %w", out.Name, err)
 		}

@@ -380,9 +380,9 @@ func TestQuotaThresholdInvalidVsUnset(t *testing.T) {
 }
 
 // TestQuotaThresholdNonNumericVsUnset pins presence-aware threshold parsing:
-// a present non-numeric value (e.g. "abc") must fail enrichment instead of
-// being silently skipped as unset (quota off, which could clear a confirmed
-// alarm). Absent fields and empty strings/elements stay unset, as do 0/-1.
+// a present non-numeric value (e.g. "abc" or "0 GiB") must fail enrichment
+// instead of being silently skipped as unset (quota off, which could clear a
+// confirmed alarm). Absent fields and empty strings/elements stay unset, as do 0/-1.
 func TestQuotaThresholdNonNumericVsUnset(t *testing.T) {
 	const gib = 1024 * 1024 * 1024
 	cases := []struct {
@@ -396,11 +396,14 @@ func TestQuotaThresholdNonNumericVsUnset(t *testing.T) {
 	}{
 		{name: "non-numeric block", block: "abc", present: true, wantErr: true},
 		{name: "non-numeric notify", notify: "abc", present: true, wantErr: true},
+		{name: "trailing text after zero block", block: "0 GiB", present: true, wantErr: true},
+		{name: "trailing text after positive notify", notify: "128junk", present: true, wantErr: true},
 		{name: "empty strings", present: true},
 		{name: "absent"},
 		{name: "unset -1", block: "-1", notify: "-1", present: true},
 		{name: "unset 0", block: "0", notify: "0", present: true},
 		{name: "normal", block: "128", notify: "1024", present: true, wantBlock: 128 * gib, wantNotify: 1024 * gib},
+		{name: "whitespace and exponent", block: " 0.5 ", notify: " 1e2 ", present: true, wantBlock: gib / 2, wantNotify: 100 * gib},
 	}
 	// JSON values are quoted strings (numField's string branch); XML values
 	// are raw element text. Empty present values exercise the empty case.
@@ -477,6 +480,7 @@ func TestQuotaThresholdNonNumericVsUnset(t *testing.T) {
 			want    int64
 		}{
 			{name: "non-numeric", jsonVal: `"abc"`, xmlVal: "abc", wantErr: true},
+			{name: "trailing text", jsonVal: `"0 bytes"`, xmlVal: "0 bytes", wantErr: true},
 			{name: "empty", jsonVal: `""`, xmlVal: ""},
 			{name: "unset -1", jsonVal: `-1`, xmlVal: "-1"},
 			{name: "valid", jsonVal: `134217728`, xmlVal: "134217728", want: 134217728},
