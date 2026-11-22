@@ -48,7 +48,7 @@ func ensureMariaParams(dsn string) string {
 }
 
 func (m *MariaDB) Migrate(ctx context.Context) error {
-	return Migrate(ctx, m.db, m.migrations)
+	return Migrate(ctx, m.db, m.migrations, EngineMariaDB)
 }
 
 const upsertStateMaria = `

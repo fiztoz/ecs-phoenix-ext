@@ -2,10 +2,14 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"io/fs"
-	"path/filepath"
+	"os"
+	"strconv"
 	"testing"
 	"time"
+
+	"github.com/go-sql-driver/mysql"
 
 	ecsphoenixext "github.com/fiztoz/ecs-phoenix-ext"
 )
@@ -23,126 +27,257 @@ var v4Migrations = []struct {
 	{4, "migrations/004_observation_state.up.sql"},
 }
 
-func TestMigrateUpgradesVersion4DatabaseInPlace(t *testing.T) {
+// migrateEngine opens a CLEAN, unmigrated schema so each test can stage an
+// exact pre-upgrade (or interrupted) state before calling Migrate.
+type migrateEngine struct {
+	name   string
+	engine string
+	open   func(t *testing.T) (Store, *sql.DB)
+}
+
+func migrateEngines(t *testing.T) []migrateEngine {
+	t.Helper()
+	out := []migrateEngine{{name: "sqlite", engine: EngineSQLite, open: func(t *testing.T) (Store, *sql.DB) {
+		s := openTestSQLite(t)
+		return s, s.db
+	}}}
+	if dsn := os.Getenv("TEST_MARIADB_DSN"); dsn != "" {
+		out = append(out, migrateEngine{name: "mariadb", engine: EngineMariaDB, open: func(t *testing.T) (Store, *sql.DB) {
+			return openCleanMaria(t, dsn)
+		}})
+	} else {
+		t.Log("TEST_MARIADB_DSN unset; MariaDB migration legs skipped")
+	}
+	return out
+}
+
+// openCleanMaria gives each test its own database so staged schemas never
+// collide with the shared schema other store tests use. The database is
+// dropped on cleanup.
+func openCleanMaria(t *testing.T, dsn string) (Store, *sql.DB) {
+	t.Helper()
 	ctx := context.Background()
-	dsn := "file:" + filepath.Join(t.TempDir(), "v4.db")
-	s, err := OpenSQLite(dsn, ecsphoenixext.Migrations)
+	cfg, err := mysql.ParseDSN(dsn)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = s.Close() })
+	boot, err := sql.Open("mysql", cfg.FormatDSN())
+	if err != nil {
+		t.Fatal(err)
+	}
+	dbName := "ecs_mig_" + strconv.FormatInt(time.Now().UTC().UnixNano(), 36)
+	if _, err := boot.ExecContext(ctx, "CREATE DATABASE `"+dbName+"`"); err != nil {
+		_ = boot.Close()
+		t.Fatal(err)
+	}
+	cfg.DBName = dbName
+	s, err := OpenMariaDB(cfg.FormatDSN(), ecsphoenixext.Migrations)
+	if err != nil {
+		_, _ = boot.ExecContext(ctx, "DROP DATABASE `"+dbName+"`")
+		_ = boot.Close()
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = s.Close()
+		if _, err := boot.ExecContext(ctx, "DROP DATABASE `"+dbName+"`"); err != nil {
+			t.Errorf("drop test database %s: %v", dbName, err)
+		}
+		_ = boot.Close()
+	})
+	return s, s.db
+}
 
-	// Build the pre-activity schema and pretend the pod recorded it.
+func execMigrationFile(t *testing.T, db *sql.DB, file string) {
+	t.Helper()
+	body, err := fs.ReadFile(ecsphoenixext.Migrations, file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(context.Background(), string(body)); err != nil {
+		t.Fatalf("stage %s: %v", file, err)
+	}
+}
+
+// stageVersions applies migrations 1..upTo the way the OLD code did (whole
+// file, then a separate version INSERT) and records each version.
+func stageVersions(t *testing.T, db *sql.DB, upTo int) {
+	t.Helper()
+	ctx := context.Background()
 	for _, m := range v4Migrations {
-		body, err := fs.ReadFile(ecsphoenixext.Migrations, m.file)
-		if err != nil {
-			t.Fatal(err)
+		if m.version > upTo {
+			break
 		}
-		if _, err := s.db.ExecContext(ctx, string(body)); err != nil {
-			t.Fatalf("apply %s: %v", m.file, err)
-		}
-		if _, err := s.db.ExecContext(ctx,
+		execMigrationFile(t, db, m.file)
+		if _, err := db.ExecContext(ctx,
 			`INSERT INTO ext_ecs_usage_schema_migrations (version, applied_at) VALUES (?, ?)`,
 			m.version, time.Now().UTC()); err != nil {
 			t.Fatal(err)
 		}
 	}
-	// A row written by the old code: no mpu_parts column existed.
-	oldPolled := time.Date(2026, 10, 5, 9, 0, 0, 0, time.UTC)
-	if _, err := s.db.ExecContext(ctx, `
+}
+
+func schemaVersion(t *testing.T, db *sql.DB) int {
+	t.Helper()
+	var version int
+	if err := db.QueryRowContext(context.Background(),
+		`SELECT COALESCE(MAX(version), 0) FROM ext_ecs_usage_schema_migrations`).Scan(&version); err != nil {
+		t.Fatal(err)
+	}
+	return version
+}
+
+func TestMigrateUpgradesVersion4DatabaseInPlace(t *testing.T) {
+	for _, eng := range migrateEngines(t) {
+		t.Run(eng.name, func(t *testing.T) {
+			ctx := context.Background()
+			st, db := eng.open(t)
+
+			// Build the pre-activity schema and pretend the pod recorded it.
+			stageVersions(t, db, 4)
+			// A row written by the old code: no mpu_parts column existed.
+			oldPolled := time.Date(2026, 10, 5, 9, 0, 0, 0, time.UTC)
+			if _, err := db.ExecContext(ctx, `
 INSERT INTO ext_ecs_usage_state
   (namespace, bucket, used_bytes, objects, mpu_bytes, uptodate_till,
    polled_at, over_streak, confirmed_over, block_known, notify_known)
 VALUES ('prod-ns', 'legacy-bkt', 2048, 12, 0, ?, ?, 0, 0, 0, 0)`,
-		oldPolled, oldPolled); err != nil {
-		t.Fatalf("seed legacy row: %v", err)
-	}
-	if hasColumn(t, s, "ext_ecs_usage_state", "mpu_parts") {
-		t.Fatal("setup: the v4 schema must not have mpu_parts yet")
-	}
+				oldPolled, oldPolled); err != nil {
+				t.Fatalf("seed legacy row: %v", err)
+			}
+			if hasColumn(t, db, eng.engine, "ext_ecs_usage_state", "mpu_parts") {
+				t.Fatal("setup: the v4 schema must not have mpu_parts yet")
+			}
 
-	// The upgrade the real deployment performs on start.
-	if err := s.Migrate(ctx); err != nil {
-		t.Fatalf("migrate v4 -> latest: %v", err)
-	}
+			// The upgrade the real deployment performs on start.
+			if err := st.Migrate(ctx); err != nil {
+				t.Fatalf("migrate v4 -> latest: %v", err)
+			}
+			if version := schemaVersion(t, db); version != 5 {
+				t.Fatalf("schema version = %d, want 5", version)
+			}
+			if !hasColumn(t, db, eng.engine, "ext_ecs_usage_state", "mpu_parts") {
+				t.Fatal("migration 005 did not add mpu_parts to the existing state table")
+			}
+			// The pre-existing row survives and defaults to "no parts observed".
+			rows, err := st.States(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(rows) != 1 || rows[0].Bucket != "legacy-bkt" || rows[0].UsedBytes != 2048 {
+				t.Fatalf("legacy row did not survive the upgrade: %+v (err %v)", rows, err)
+			}
+			if rows[0].MPUParts != 0 {
+				t.Fatalf("legacy mpu_parts = %d, want the 0 default", rows[0].MPUParts)
+			}
 
-	var version int
-	if err := s.db.QueryRowContext(ctx,
-		`SELECT COALESCE(MAX(version), 0) FROM ext_ecs_usage_schema_migrations`).Scan(&version); err != nil {
-		t.Fatal(err)
-	}
-	if version != 5 {
-		t.Fatalf("schema version = %d, want 5", version)
-	}
-	if !hasColumn(t, s, "ext_ecs_usage_state", "mpu_parts") {
-		t.Fatal("migration 005 did not add mpu_parts to the existing state table")
-	}
-	// The pre-existing row survives and defaults to "no parts observed".
-	rows, err := s.States(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(rows) != 1 || rows[0].Bucket != "legacy-bkt" || rows[0].UsedBytes != 2048 {
-		t.Fatalf("legacy row did not survive the upgrade: %+v (err %v)", rows, err)
-	}
-	if rows[0].MPUParts != 0 {
-		t.Fatalf("legacy mpu_parts = %d, want the 0 default", rows[0].MPUParts)
-	}
-
-	// New writes carry the column, and the activity table is queryable.
-	if err := s.ReplaceObservation(ctx, Observation{
-		Namespace: "prod-ns",
-		NamespaceState: NamespaceState{
-			Namespace: "prod-ns", UsedBytes: 4096, Objects: 20, PolledAt: oldPolled.Add(time.Hour),
-		},
-		Buckets: []StateRow{{
-			Namespace: "prod-ns", Bucket: "legacy-bkt", UsedBytes: 4096, Objects: 20,
-			MPUParts: 7, PolledAt: oldPolled.Add(time.Hour),
-		}},
-	}); err != nil {
-		t.Fatal(err)
-	}
-	rows, err = s.States(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(rows) != 1 || rows[0].MPUParts != 7 {
-		t.Fatalf("mpu_parts after upgrade = %+v, want 7", rows)
-	}
-	hours, err := s.ActivityHours(ctx, "prod-ns", time.Time{})
-	if err != nil {
-		t.Fatalf("activity table not usable after upgrade: %v", err)
-	}
-	if len(hours) != 0 {
-		t.Fatalf("fresh activity table returned rows: %+v", hours)
-	}
-	// Idempotent: a second start changes nothing.
-	if err := s.Migrate(ctx); err != nil {
-		t.Fatalf("second migrate: %v", err)
+			// New writes carry the column, and the activity table is queryable.
+			if err := st.ReplaceObservation(ctx, Observation{
+				Namespace: "prod-ns",
+				NamespaceState: NamespaceState{
+					Namespace: "prod-ns", UsedBytes: 4096, Objects: 20, PolledAt: oldPolled.Add(time.Hour),
+				},
+				Buckets: []StateRow{{
+					Namespace: "prod-ns", Bucket: "legacy-bkt", UsedBytes: 4096, Objects: 20,
+					MPUParts: 7, PolledAt: oldPolled.Add(time.Hour),
+				}},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			rows, err = st.States(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(rows) != 1 || rows[0].MPUParts != 7 {
+				t.Fatalf("mpu_parts after upgrade = %+v, want 7", rows)
+			}
+			hours, err := st.ActivityHours(ctx, "prod-ns", time.Time{})
+			if err != nil {
+				t.Fatalf("activity table not usable after upgrade: %v", err)
+			}
+			if len(hours) != 0 {
+				t.Fatalf("fresh activity table returned rows: %+v", hours)
+			}
+			// Idempotent: a second start changes nothing.
+			if err := st.Migrate(ctx); err != nil {
+				t.Fatalf("second migrate: %v", err)
+			}
+		})
 	}
 }
 
-func hasColumn(t *testing.T, s *SQLite, table, column string) bool {
+// TestMigrateRecoversInterruptedMigration stages the crash window of the old
+// code — DDL applied but the version row never recorded — and asserts the
+// next startup completes instead of failing on already-applied statements.
+func TestMigrateRecoversInterruptedMigration(t *testing.T) {
+	for _, eng := range migrateEngines(t) {
+		t.Run(eng.name, func(t *testing.T) {
+			scenarios := []struct {
+				name  string
+				stage func(t *testing.T, db *sql.DB)
+			}{
+				{name: "005-full-ddl", stage: func(t *testing.T, db *sql.DB) {
+					stageVersions(t, db, 4)
+					// All of 005's DDL landed; the version INSERT never ran.
+					execMigrationFile(t, db, "migrations/005_activity.up.sql")
+				}},
+				{name: "005-partial-ddl", stage: func(t *testing.T, db *sql.DB) {
+					stageVersions(t, db, 4)
+					// Only 005's first statement (ADD COLUMN mpu_parts) landed
+					// before the crash; the tables and index did not.
+					body, err := fs.ReadFile(ecsphoenixext.Migrations, "migrations/005_activity.up.sql")
+					if err != nil {
+						t.Fatal(err)
+					}
+					stmts, err := splitStatements(string(body))
+					if err != nil || len(stmts) == 0 {
+						t.Fatalf("split 005: %v (%d statements)", err, len(stmts))
+					}
+					if _, err := db.ExecContext(context.Background(), stmts[0]); err != nil {
+						t.Fatalf("stage partial 005: %v", err)
+					}
+				}},
+				{name: "002-drop-column", stage: func(t *testing.T, db *sql.DB) {
+					stageVersions(t, db, 1)
+					// The DROP landed but version 2 was never recorded.
+					execMigrationFile(t, db, "migrations/002_drop_sample_time.up.sql")
+				}},
+			}
+			for _, sc := range scenarios {
+				t.Run(sc.name, func(t *testing.T) {
+					ctx := context.Background()
+					st, db := eng.open(t)
+					sc.stage(t, db)
+
+					if err := st.Migrate(ctx); err != nil {
+						t.Fatalf("recover interrupted migration: %v", err)
+					}
+					if version := schemaVersion(t, db); version != 5 {
+						t.Fatalf("schema version after recovery = %d, want 5", version)
+					}
+					if !hasColumn(t, db, eng.engine, "ext_ecs_usage_state", "mpu_parts") {
+						t.Fatal("recovery did not complete migration 005 (mpu_parts missing)")
+					}
+					if hasColumn(t, db, eng.engine, "ext_ecs_usage_state", "sample_time") {
+						t.Fatal("recovery left sample_time in place (migration 002 not honoured)")
+					}
+					if _, err := st.ActivityHours(ctx, "recover-ns", time.Time{}); err != nil {
+						t.Fatalf("activity table not usable after recovery: %v", err)
+					}
+					// A further restart is still a no-op.
+					if err := st.Migrate(ctx); err != nil {
+						t.Fatalf("migrate after recovery: %v", err)
+					}
+				})
+			}
+		})
+	}
+}
+
+func hasColumn(t *testing.T, db *sql.DB, engine, table, column string) bool {
 	t.Helper()
-	rows, err := s.db.Query(`PRAGMA table_info(` + table + `)`)
+	exists, err := columnExists(context.Background(), db, engine, table, column)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer rows.Close()
-	for rows.Next() {
-		var cid int
-		var name, ctype string
-		var notnull, pk int
-		var dflt any
-		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err != nil {
-			t.Fatal(err)
-		}
-		if name == column {
-			return true
-		}
-	}
-	if err := rows.Err(); err != nil {
-		t.Fatal(err)
-	}
-	return false
+	return exists
 }

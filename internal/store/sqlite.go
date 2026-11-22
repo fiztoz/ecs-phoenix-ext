@@ -48,7 +48,7 @@ func ensureSQLiteParams(dsn string) string {
 }
 
 func (s *SQLite) Migrate(ctx context.Context) error {
-	return Migrate(ctx, s.db, s.migrations)
+	return Migrate(ctx, s.db, s.migrations, EngineSQLite)
 }
 
 const upsertStateSQLite = `
