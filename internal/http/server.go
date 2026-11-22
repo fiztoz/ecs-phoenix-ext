@@ -56,6 +56,9 @@ type Server struct {
 	icon []byte
 	ops  *ops.Service
 	mcp  *mcp.Server
+	// sessions backs the ecs_ui_session cookie with opaque random ids;
+	// in-memory, single-replica (see sessionStore).
+	sessions *sessionStore
 }
 
 // New parses templates and builds the server.
@@ -107,7 +110,8 @@ func New(deps Deps) (*Server, error) {
 		version = "dev"
 	}
 	return &Server{deps: deps, tmpl: tmpl, icon: icon, ops: svc,
-		mcp: mcp.New(svc, deps.Log, "ecs-phoenix-ext", version)}, nil
+		mcp:      mcp.New(svc, deps.Log, "ecs-phoenix-ext", version),
+		sessions: newSessionStore(12 * time.Hour)}, nil
 }
 
 // Handler returns the mux with routes registered under BASE_PATH and, when
@@ -174,8 +178,9 @@ func (s *Server) securityHeaders(next http.HandlerFunc) http.HandlerFunc {
 //
 // Credential hand-off: a valid Authorization: Bearer or ui_token parameter
 // (the form Phoenix's gated /frame redirect uses) is exchanged for a session
-// cookie, because the extension's own links and subsequent navigations cannot
-// carry the token forward. The iframe embedding Phoenix is same-host, so the
+// cookie carrying an opaque random id (never the credential itself), because
+// the extension's own links and subsequent navigations cannot carry the
+// token forward. The iframe embedding Phoenix is same-host, so the
 // cookie is first-party; SameSite=Lax keeps cross-site top-level POSTs from
 // replaying it.
 func (s *Server) uiAuth(next http.HandlerFunc) http.HandlerFunc {
@@ -185,9 +190,9 @@ func (s *Server) uiAuth(next http.HandlerFunc) http.HandlerFunc {
 			next(w, r)
 			return
 		}
-		// Session cookie from an earlier hand-off.
-		if c, err := r.Cookie(uiCookieName); err == nil &&
-			subtle.ConstantTimeCompare([]byte(c.Value), []byte(want)) == 1 {
+		// Session cookie from an earlier hand-off: an opaque id backed by
+		// the in-memory store, not the credential.
+		if c, err := r.Cookie(uiCookieName); err == nil && s.sessions.valid(c.Value) {
 			next(w, r)
 			return
 		}
@@ -206,12 +211,17 @@ func (s *Server) uiAuth(next http.HandlerFunc) http.HandlerFunc {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
-		// Valid credential: swap it for the session cookie so follow-up
-		// navigations inside the extension stay authenticated without the
-		// token reappearing in URLs.
+		// Valid credential: swap it for a fresh opaque session id so
+		// follow-up navigations inside the extension stay authenticated
+		// without the token reappearing in URLs or in the cookie itself.
+		id, err := s.sessions.issue()
+		if err != nil {
+			http.Error(w, "session issuance failed", http.StatusInternalServerError)
+			return
+		}
 		http.SetCookie(w, &http.Cookie{
 			Name:     uiCookieName,
-			Value:    want,
+			Value:    id,
 			Path:     uiCookiePath(s.deps.BasePath),
 			HttpOnly: true,
 			Secure:   s.deps.UICookieSecure,

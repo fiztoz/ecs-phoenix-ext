@@ -61,12 +61,13 @@ func (s *Server) callerAuth(scope string, next http.HandlerFunc) http.HandlerFun
 	}
 }
 
-// uiCredentialOK reports a valid UI_TOKEN as Bearer or session cookie.
+// uiCredentialOK reports a valid session cookie (opaque id issued by a
+// UI_TOKEN hand-off) or the UI_TOKEN itself as Bearer header.
 func (s *Server) uiCredentialOK(r *http.Request) bool {
-	want := []byte(s.deps.UIToken)
-	if c, err := r.Cookie(uiCookieName); err == nil && subtle.ConstantTimeCompare([]byte(c.Value), want) == 1 {
+	if c, err := r.Cookie(uiCookieName); err == nil && s.sessions.valid(c.Value) {
 		return true
 	}
+	want := []byte(s.deps.UIToken)
 	got := bearerToken(r)
 	return got != "" && subtle.ConstantTimeCompare([]byte(got), want) == 1
 }
