@@ -64,7 +64,20 @@ func run() error {
 	// 503 until a poll succeeds (Phoenix dependency monitor).
 	p := poller.New(ctx, client, st, cfg.ECSNamespace, cfg.PollInterval, log)
 	p.SetActivityWindow(cfg.ActivityWindow, cfg.ActivityRetention)
-	go p.Run(ctx)
+	pollerDone := make(chan struct{})
+	go func() { p.Run(ctx); close(pollerDone) }()
+
+	// waitPoller joins the poller before logout/store close, so an in-flight
+	// poll cannot outlive the ECS session or write to a closed DB. Run exits on
+	// ctx.Done and its ECS calls carry ctx, so the wait is normally immediate;
+	// the bound only matters if a poll is stuck.
+	waitPoller := func() {
+		select {
+		case <-pollerDone:
+		case <-time.After(5 * time.Second):
+			log.Warn("poller did not stop within 5s; proceeding with shutdown")
+		}
+	}
 
 	srv, err := newHTTPServer(cfg, p, st, log)
 	if err != nil {
@@ -88,18 +101,20 @@ func run() error {
 	select {
 	case err := <-httpErr:
 		stop()
+		waitPoller()
 		shutdown(client, st, log)
 		return fmt.Errorf("http: %w", err) // cannot bind: crash
 	case <-ctx.Done():
 	}
 
-	// Graceful shutdown: HTTP (5s) → poller stops via ctx →
+	// Graceful shutdown: HTTP (5s) → join the poller (5s bound) →
 	// logout (2-3s, never force=true) → close DB.
 	shCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	if err := httpServer.Shutdown(shCtx); err != nil {
 		log.Warn("http shutdown", "err", err)
 	}
 	cancel()
+	waitPoller()
 	shutdown(client, st, log)
 	log.Info("ecs-phoenix-ext stopped")
 	return nil
