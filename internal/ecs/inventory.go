@@ -123,8 +123,14 @@ func (c *Client) BucketMetas(ctx context.Context, namespace string) (map[string]
 		for _, m := range metas {
 			out[m.Name] = m
 		}
-		if next == "" || seenMarkers[next] {
+		if next == "" {
 			return out, nil
+		}
+		// A repeated non-empty marker means the server is paging
+		// anomalously; returning a partial bucket list would let
+		// callers prune buckets that still exist.
+		if seenMarkers[next] {
+			return nil, fmt.Errorf("ecs: bucket list pagination repeated marker %q; refusing partial result", next)
 		}
 		seenMarkers[next] = true
 		marker = next

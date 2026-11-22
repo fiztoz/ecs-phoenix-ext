@@ -335,8 +335,8 @@ func TestPaginationLoopGuard(t *testing.T) {
 	f.billing = func(w http.ResponseWriter, r *http.Request, _ int) {
 		atomic.AddInt32(&calls, 1)
 		w.Header().Set("Content-Type", "application/json")
-		// Always the same non-empty marker: the client must stop instead
-		// of looping forever.
+		// Always the same non-empty marker: the client must stop the loop
+		// WITH AN ERROR rather than publish a partial page set.
 		fmt.Fprint(w, `{"namespace":"ns","total_size":1,"total_size_unit":"KB","total_objects":1,
 		  "sample_time":"2026-08-18T09:55:00Z",
 		  "bucket_billing_info":[{"name":"b1","total_size":1,"total_size_unit":"KB","total_objects":1,"sample_time":"2026-08-18T09:55:00Z"}],
@@ -346,11 +346,11 @@ func TestPaginationLoopGuard(t *testing.T) {
 	defer srv.Close()
 
 	c := newTestClient(t, srv.URL)
-	if _, err := c.NamespaceBilling(context.Background(), "ns"); err != nil {
-		t.Fatalf("NamespaceBilling: %v", err)
+	if _, err := c.NamespaceBilling(context.Background(), "ns"); err == nil {
+		t.Fatal("NamespaceBilling: want error on repeated marker, got nil")
 	}
 	if got := atomic.LoadInt32(&calls); got != 2 {
-		t.Fatalf("billing calls = %d, want 2 (repeat marker must stop the loop)", got)
+		t.Fatalf("billing calls = %d, want 2 (repeat marker must stop the loop with an error)", got)
 	}
 }
 

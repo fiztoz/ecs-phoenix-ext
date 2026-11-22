@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
 )
 
@@ -375,5 +376,36 @@ func TestQuotaThresholdInvalidVsUnset(t *testing.T) {
 				})
 			}
 		})
+	}
+}
+
+// A repeated non-empty marker means the server is paging anomalously. The
+// loop must stop after the repeat is detected AND report an error: returning
+// the partial bucket list would make omitted buckets look deleted.
+func TestBucketMetasPaginationRepeatMarker(t *testing.T) {
+	var bucketCalls int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/login":
+			w.Header().Set("X-SDS-AUTH-TOKEN", "tok-1")
+			w.WriteHeader(http.StatusOK)
+		case strings.HasPrefix(r.URL.Path, "/object/bucket"):
+			atomic.AddInt32(&bucketCalls, 1)
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprint(w, `{"object_bucket": [
+			  {"name": "b1", "namespace": "ns", "block_size": 10}
+			], "next_marker": "same"}`)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	c := newTestClient(t, srv.URL)
+	if _, err := c.BucketMetas(context.Background(), "prod-ns"); err == nil {
+		t.Fatal("BucketMetas: want error on repeated marker, got nil")
+	}
+	if got := atomic.LoadInt32(&bucketCalls); got != 2 {
+		t.Fatalf("bucket calls = %d, want 2 (repeat marker must stop the loop with an error)", got)
 	}
 }
