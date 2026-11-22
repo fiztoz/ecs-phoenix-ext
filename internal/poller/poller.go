@@ -448,7 +448,7 @@ func (p *Poller) pollOnce(ctx context.Context) {
 			Notify:        store.Observed(bs.NotifyKnown, bs.NotificationSize),
 		})
 	}
-	if err := p.store.ReplaceObservation(ctx, store.Observation{
+	obs := store.Observation{
 		Namespace: p.namespace,
 		NamespaceState: store.NamespaceState{
 			Namespace:     p.namespace,
@@ -462,8 +462,25 @@ func (p *Poller) pollOnce(ctx context.Context) {
 			Notify:        store.Observed(nsNotifyKnown, nsNotify),
 		},
 		Buckets: rows,
-	}); err != nil {
-		p.log.Error("poller: persist state failed", "err", err)
+	}
+	if err := p.store.ReplaceObservation(ctx, obs); err != nil {
+		// One retry for a transient store hiccup before falling back.
+		if err = p.store.ReplaceObservation(ctx, obs); err != nil {
+			p.log.Error("poller: persist state failed", "err", err)
+			// The durable store still holds the previous alarm state, so the
+			// snapshot must not publish streak/confirmation ahead of it: a
+			// restart seeds from the durable rows and would otherwise lose an
+			// alarm this poll only appeared to confirm. Carry the prior
+			// durable values instead; usage numbers stay fresh. carried()
+			// reads the snapshot, so the next poll re-advances from exactly
+			// the durable baseline (no double-count, no lost streak).
+			for i := range buckets {
+				c := prev[buckets[i].Name]
+				buckets[i].OverStreak = c.streak
+				buckets[i].ConfirmedOver = c.confirmed
+			}
+			nsStreak, nsConfirmed = nsPrevStreak, nsPrevConfirmed
+		}
 	}
 
 	// Derived activity is best-effort, like inventory: a store failure here
