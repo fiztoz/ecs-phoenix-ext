@@ -56,15 +56,12 @@ func Load() (*Config, error) {
 		return nil, fmt.Errorf("config: %w", err)
 	}
 
-	cfg.ECSMgmtURL = strings.TrimRight(strings.TrimSpace(cfg.ECSMgmtURL), "/")
-	if cfg.ECSMgmtURL == "" {
-		return nil, fmt.Errorf("config: ECS_MGMT_URL must not be empty")
-	}
-	// Login sends the management credential via HTTP Basic auth, so a plaintext
-	// http base URL would leak NAMESPACE_ADMIN-equivalent secrets. ECS_TLS_INSECURE
-	// is the documented lab escape hatch; it skips cert verification over https.
-	if u, err := url.Parse(cfg.ECSMgmtURL); err != nil || u.Scheme != "https" || u.Host == "" {
-		return nil, fmt.Errorf("config: ECS_MGMT_URL must be an https URL (got %q); ECS_TLS_INSECURE only skips cert verification, it does not allow plaintext http", cfg.ECSMgmtURL)
+	// Login uses HTTP Basic auth. ECS_TLS_INSECURE only skips certificate
+	// verification; it must never enable plaintext HTTP.
+	var err error
+	cfg.ECSMgmtURL, err = validateECSMgmtURL(cfg.ECSMgmtURL)
+	if err != nil {
+		return nil, err
 	}
 	cfg.SizeUnit = strings.ToUpper(strings.TrimSpace(cfg.SizeUnit))
 	if cfg.SizeUnit == "" {
@@ -117,4 +114,32 @@ func Load() (*Config, error) {
 	}
 
 	return &cfg, nil
+}
+
+func validateECSMgmtURL(raw string) (string, error) {
+	normalized := strings.TrimRight(strings.TrimSpace(raw), "/")
+	if normalized == "" {
+		return "", fmt.Errorf("config: ECS_MGMT_URL must not be empty")
+	}
+	if strings.ContainsAny(normalized, "?#") {
+		return "", fmt.Errorf("config: ECS_MGMT_URL must not contain a query or fragment")
+	}
+
+	u, err := url.Parse(normalized)
+	if err != nil {
+		// A parse error can contain the original URL, including userinfo.
+		return "", fmt.Errorf("config: ECS_MGMT_URL must be a valid URL")
+	}
+	if u.Scheme != "https" {
+		return "", fmt.Errorf("config: ECS_MGMT_URL must be an absolute HTTPS URL")
+	}
+	if u.Hostname() == "" {
+		return "", fmt.Errorf("config: ECS_MGMT_URL must include a host")
+	}
+	if u.User != nil {
+		return "", fmt.Errorf("config: ECS_MGMT_URL must not contain userinfo")
+	}
+
+	// Parse lowercases the scheme; return the validated URL, not the raw input.
+	return u.String(), nil
 }
