@@ -174,13 +174,14 @@ func (s *Server) securityHeaders(next http.HandlerFunc) http.HandlerFunc {
 // Health endpoints are deliberately NOT behind this guard: Phoenix HTTP
 // monitors hit them without a Bearer token.
 //
-// Credential hand-off: a valid Authorization: Bearer or ui_token parameter
+// Credential hand-off: a valid Authorization: Bearer or ui_token query parameter
 // (the form Phoenix's gated /frame redirect uses) is exchanged for a session
 // cookie carrying an opaque random id (never the credential itself), because
 // the extension's own links and subsequent navigations cannot carry the
 // token forward. The iframe embedding Phoenix is same-host, so the
 // cookie is first-party; SameSite=Lax keeps cross-site top-level POSTs from
 // replaying it.
+// Query hand-offs redirect to the same path without ui_token.
 func (s *Server) uiAuth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		want := s.deps.UIToken
@@ -191,6 +192,9 @@ func (s *Server) uiAuth(next http.HandlerFunc) http.HandlerFunc {
 		// Session cookie from an earlier hand-off: an opaque id backed by
 		// the in-memory store, not the credential.
 		if c, err := r.Cookie(uiCookieName); err == nil && s.sessions.valid(c.Value) {
+			if redirectWithoutUIToken(w, r) {
+				return
+			}
 			next(w, r)
 			return
 		}
@@ -226,8 +230,28 @@ func (s *Server) uiAuth(next http.HandlerFunc) http.HandlerFunc {
 			SameSite: http.SameSiteLaxMode,
 			MaxAge:   12 * 60 * 60,
 		})
+		if redirectWithoutUIToken(w, r) {
+			return
+		}
 		next(w, r)
 	}
+}
+
+// redirectWithoutUIToken replaces an authenticated query hand-off with a
+// same-path URL that preserves unrelated query parameters. URL.Query decodes
+// parameter names before Del, so encoded and repeated ui_token keys are all
+// removed from the redirect target.
+func redirectWithoutUIToken(w http.ResponseWriter, r *http.Request) bool {
+	query := r.URL.Query()
+	if _, ok := query["ui_token"]; !ok {
+		return false
+	}
+	query.Del("ui_token")
+	cleanURL := *r.URL
+	cleanURL.RawQuery = query.Encode()
+	cleanURL.ForceQuery = false
+	http.Redirect(w, r, cleanURL.RequestURI(), http.StatusSeeOther)
+	return true
 }
 
 // uiCookieName is the session cookie set after a successful UI_TOKEN hand-off.

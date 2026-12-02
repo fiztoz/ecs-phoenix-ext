@@ -246,10 +246,10 @@ Phoenix embeds the dashboard in an iframe via its gated
 `GET /api/extensions/{id}/frame` endpoint. When the Phoenix chart sets
 `extensions[].uiToken` (rendered into Phoenix's `PHOENIX_EXTENSIONS`
 Secret), the redirect arrives once as `{base}/?ui_token=…`; this server
-swaps it for the `ecs_ui_session` cookie, and the wallboard link and
-subsequent navigations then work without the token reappearing in URLs. The
-cookie is HTTPS-only and carries an opaque random session id. Deploy behind
-TLS for browser sessions. Sessions
+swaps it for the HTTPS-only `ecs_ui_session` cookie and returns a 303 to
+the same path without `ui_token`. Later navigation uses the cookie, which
+carries an opaque random session id, not the credential. Deploy behind TLS
+for browser sessions. Sessions
 live in an in-memory store suited to the single-replica deployment. A
 restart drops them: a pre-restart cookie stops validating and the user
 re-launches via Phoenix (the hand-off re-issues a session) or sends the
