@@ -202,14 +202,18 @@ that list before deploying a migration that creates another table.
 
 Separate Deployment (not a sidecar), Service, and an Ingress path
 `/storage` **before** the catch-all `/`. See `deploy/manifests/`.
-The standalone NetworkPolicy allows ECS `:4443`, DNS, and MariaDB
-`:3306` to pods labeled `app.kubernetes.io/component: mariadb` in the same
-namespace. For an external database, replace that pod selector with an
-ipBlock of the database host only (see the comments in
+The standalone NetworkPolicy allows ECS `:4443`, MariaDB `:3306` to pods
+labeled `app.kubernetes.io/component: mariadb` in the same namespace, and
+TCP/UDP DNS only to `kube-system` pods labeled `k8s-app: kube-dns`. Adjust
+both DNS selector values if the cluster's DNS add-on uses different labels.
+For NodeLocal DNSCache, replace the DNS selector peer with an `ipBlock` for
+the exact `localDnsIp` `/32` configured by the `node-local-dns` ConfigMap.
+For an external database, replace the MariaDB pod selector with an ipBlock
+of the database host only (see the comments in
 `deploy/manifests/networkpolicy.yaml`) and set the port if it is not 3306.
-Do not open `0.0.0.0/0`. Phoenix's own NetworkPolicy is not widened; the
-chart-generated extension policy already permits database egress and is a
-separate object.
+Do not use an empty DNS destination or open `0.0.0.0/0`. Phoenix's own
+NetworkPolicy is not widened; the chart-generated extension policy already
+permits database egress and is a separate object.
 
 Phoenix-side wiring (in the Phoenix chart overlay):
 
