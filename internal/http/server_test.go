@@ -256,11 +256,15 @@ func TestUITokenCookieExchange(t *testing.T) {
 	s := newTestServer(t, goodSnapshot(), store.NewMem(), "test-ui-value")
 	h := s.Handler()
 
-	// Hand-off: ui_token query parameter authenticates and sets the cookie.
+	// Hand-off: ui_token authenticates, sets the cookie, and redirects to the
+	// same path without retaining the token or dropping unrelated parameters.
 	rr := httptest.NewRecorder()
-	h.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/?ui_token=test-ui-value", nil))
-	if rr.Code != http.StatusOK {
-		t.Fatalf("ui_token hand-off = %d, want 200", rr.Code)
+	h.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/?ui_token=test-ui-value&view=compact", nil))
+	if rr.Code != http.StatusSeeOther {
+		t.Fatalf("ui_token hand-off = %d, want 303", rr.Code)
+	}
+	if got := rr.Header().Get("Location"); got != "/?view=compact" {
+		t.Fatalf("ui_token hand-off Location = %q, want %q", got, "/?view=compact")
 	}
 	var session *http.Cookie
 	for _, c := range rr.Result().Cookies() {
@@ -278,9 +282,18 @@ func TestUITokenCookieExchange(t *testing.T) {
 		t.Errorf("session cookie SameSite = %v, want Lax", session.SameSite)
 	}
 
+	// Following the redirect with only the new cookie renders the dashboard.
+	req := httptest.NewRequest(http.MethodGet, rr.Header().Get("Location"), nil)
+	req.AddCookie(session)
+	rr = httptest.NewRecorder()
+	h.ServeHTTP(rr, req)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("clean hand-off target = %d, want 200", rr.Code)
+	}
+
 	// Follow-up navigation with ONLY the cookie — no token in the URL.
 	for _, path := range []string{"/", "/wallboard", "/api/buckets"} {
-		req := httptest.NewRequest(http.MethodGet, path, nil)
+		req = httptest.NewRequest(http.MethodGet, path, nil)
 		req.AddCookie(session)
 		rr = httptest.NewRecorder()
 		h.ServeHTTP(rr, req)
@@ -289,8 +302,19 @@ func TestUITokenCookieExchange(t *testing.T) {
 		}
 	}
 
+	// A repeated launch is also cleaned when the browser already has a valid
+	// session cookie; the cookie fast path must not retain the query token.
+	req = httptest.NewRequest(http.MethodGet, "/?ui_token=test-ui-value&view=compact", nil)
+	req.AddCookie(session)
+	rr = httptest.NewRecorder()
+	h.ServeHTTP(rr, req)
+	if rr.Code != http.StatusSeeOther || rr.Header().Get("Location") != "/?view=compact" {
+		t.Errorf("cookie-authenticated hand-off = %d Location %q, want 303 and clean URL",
+			rr.Code, rr.Header().Get("Location"))
+	}
+
 	// A wrong cookie value is rejected.
-	req := httptest.NewRequest(http.MethodGet, "/api/buckets", nil)
+	req = httptest.NewRequest(http.MethodGet, "/api/buckets", nil)
 	req.AddCookie(&http.Cookie{Name: "ecs_ui_session", Value: "wrong"})
 	rr = httptest.NewRecorder()
 	h.ServeHTTP(rr, req)
@@ -324,8 +348,8 @@ func TestUITokenCookieSecureFlag(t *testing.T) {
 		s.deps.UICookieSecure = secure
 		rr := httptest.NewRecorder()
 		s.Handler().ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/?ui_token="+s.deps.UIToken, nil))
-		if rr.Code != http.StatusOK {
-			t.Fatalf("secure=%v: ui_token hand-off = %d, want 200", secure, rr.Code)
+		if rr.Code != http.StatusSeeOther {
+			t.Fatalf("secure=%v: ui_token hand-off = %d, want 303", secure, rr.Code)
 		}
 		var session *http.Cookie
 		for _, c := range rr.Result().Cookies() {
@@ -338,6 +362,25 @@ func TestUITokenCookieSecureFlag(t *testing.T) {
 		}
 		if session.Secure != secure {
 			t.Errorf("secure=%v: session cookie Secure = %v, want %v", secure, session.Secure, secure)
+		}
+	}
+}
+
+func TestUITokenRedirectRemovesEquivalentQueryKeys(t *testing.T) {
+	s := newTestServer(t, goodSnapshot(), store.NewMem(), "test-ui-value")
+	h := s.Handler()
+
+	for _, path := range []string{
+		"/wallboard?ui_token=test-ui-value&ui_token=duplicate&view=compact",
+		"/wallboard?%75i_token=test-ui-value&view=compact",
+	} {
+		rr := httptest.NewRecorder()
+		h.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, path, nil))
+		if rr.Code != http.StatusSeeOther {
+			t.Errorf("hand-off %q = %d, want 303", path, rr.Code)
+		}
+		if got := rr.Header().Get("Location"); got != "/wallboard?view=compact" {
+			t.Errorf("hand-off %q Location = %q, want clean wallboard URL", path, got)
 		}
 	}
 }
@@ -366,8 +409,8 @@ func sessionCookieFromHandOff(t *testing.T, s *Server) *http.Cookie {
 	q.Set("ui_token", s.deps.UIToken)
 	rr := httptest.NewRecorder()
 	s.Handler().ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/?"+q.Encode(), nil))
-	if rr.Code != http.StatusOK {
-		t.Fatalf("hand-off = %d, want 200", rr.Code)
+	if rr.Code != http.StatusSeeOther {
+		t.Fatalf("hand-off = %d, want 303", rr.Code)
 	}
 	for _, c := range rr.Result().Cookies() {
 		if c.Name == "ecs_ui_session" {
