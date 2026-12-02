@@ -33,7 +33,10 @@ type SnapshotSource interface {
 type Deps struct {
 	Namespace string
 	BasePath  string // e.g. "/storage"; "/" for local dev
-	UIToken   string // empty = UI open (health is always open)
+	UIToken   string // empty falls back to Phoenix identity (health is always open)
+	// AllowAnonymousRead explicitly opens telemetry routes for local
+	// development when no authenticator is configured.
+	AllowAnonymousRead bool
 	// UICookieSecure sets Secure on the session cookie; enable behind TLS.
 	UICookieSecure bool
 	// Identity verifies X-Phoenix-Identity from the Phoenix extension
@@ -136,7 +139,8 @@ func (s *Server) register(mux *http.ServeMux, prefix string) {
 	mux.HandleFunc("GET "+p+"/health/quota", s.securityHeaders(s.handleQuotaAll))
 	mux.HandleFunc("GET "+p+"/health/quota/{bucket}", s.securityHeaders(s.handleQuotaBucket))
 
-	// UI-token-guarded routes (open when UI_TOKEN is empty).
+	// UI routes accept either configured authenticator and otherwise fail
+	// closed unless development-only anonymous reads were explicitly enabled.
 	mux.HandleFunc("GET "+p+"/", s.securityHeaders(s.uiAuth(s.handleDashboard)))
 	mux.HandleFunc("GET "+p+"/wallboard", s.securityHeaders(s.uiAuth(s.handleWallboard)))
 	mux.HandleFunc("GET "+p+"/api/buckets", s.securityHeaders(s.uiAuth(s.handleAPIBuckets)))
@@ -172,7 +176,7 @@ func (s *Server) securityHeaders(next http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
-// uiAuth guards dashboard/API routes when UI_TOKEN is configured.
+// uiAuth guards dashboard/API/form routes with Phoenix identity or UI_TOKEN.
 // Health endpoints are deliberately NOT behind this guard: Phoenix HTTP
 // monitors hit them without a Bearer token.
 //
@@ -185,9 +189,19 @@ func (s *Server) securityHeaders(next http.HandlerFunc) http.HandlerFunc {
 // replaying it.
 func (s *Server) uiAuth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		// A supplied Phoenix identity is authoritative and never falls back to
+		// UI_TOKEN if it is invalid or lacks read scope.
+		if r.Header.Get(identity.Header) != "" {
+			s.callerAuth(identity.ScopeRead, next)(w, r)
+			return
+		}
 		want := s.deps.UIToken
 		if want == "" {
-			next(w, r)
+			if s.deps.AllowAnonymousRead && s.deps.Identity == nil {
+				next(w, r)
+				return
+			}
+			s.uiAuthError(w, r, http.StatusUnauthorized, "unauthorized")
 			return
 		}
 		// Session cookie from an earlier hand-off: an opaque id backed by
@@ -203,12 +217,7 @@ func (s *Server) uiAuth(next http.HandlerFunc) http.HandlerFunc {
 			}
 		}
 		if got == "" || subtle.ConstantTimeCompare([]byte(got), []byte(want)) != 1 {
-			if strings.HasPrefix(r.URL.Path, "/api/") || strings.Contains(r.URL.Path, "/api/") ||
-				strings.Contains(r.Header.Get("Accept"), "application/json") {
-				writeJSONErr(w, http.StatusUnauthorized, "unauthorized")
-				return
-			}
-			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			s.uiAuthError(w, r, http.StatusUnauthorized, "unauthorized")
 			return
 		}
 		// Valid credential: swap it for a fresh opaque session id so
@@ -230,6 +239,15 @@ func (s *Server) uiAuth(next http.HandlerFunc) http.HandlerFunc {
 		})
 		next(w, r)
 	}
+}
+
+func (s *Server) uiAuthError(w http.ResponseWriter, r *http.Request, status int, message string) {
+	if strings.HasPrefix(r.URL.Path, "/api/") || strings.Contains(r.URL.Path, "/api/") ||
+		strings.Contains(r.Header.Get("Accept"), "application/json") {
+		writeJSONErr(w, status, message)
+		return
+	}
+	http.Error(w, message, status)
 }
 
 // uiCookieName is the session cookie set after a successful UI_TOKEN hand-off.

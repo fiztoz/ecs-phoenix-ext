@@ -87,7 +87,7 @@ type apiGuide struct {
 	ExtensionID string
 	ViaPhoenix  bool // PHOENIX_IDENTITY_SECRET set: the Phoenix gateway path works
 	DirectToken bool // UI_TOKEN set: direct calls need it
-	DirectOpen  bool // neither set: direct calls are unauthenticated
+	DirectOpen  bool // explicit development mode permits unauthenticated calls
 }
 
 func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
@@ -117,7 +117,7 @@ func (s *Server) buildDashboard(r *http.Request) dashboardData {
 			ExtensionID: s.deps.ExtensionID,
 			ViaPhoenix:  s.deps.Identity != nil,
 			DirectToken: s.deps.UIToken != "",
-			DirectOpen:  s.deps.Identity == nil && s.deps.UIToken == "",
+			DirectOpen:  s.deps.AllowAnonymousRead && s.deps.Identity == nil && s.deps.UIToken == "",
 		},
 	}
 	if !snap.NamespaceUptodateTill.IsZero() {

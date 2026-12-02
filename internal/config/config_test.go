@@ -13,6 +13,7 @@ func setRequiredEnv(t *testing.T, mgmtURL string) {
 	t.Setenv("ECS_USERNAME", "ecs-usage")
 	t.Setenv("ECS_PASSWORD", "dummy-password")
 	t.Setenv("DATABASE_DSN", "file:/tmp/x.db")
+	t.Setenv("UI_TOKEN", "test-ui-token")
 }
 
 func TestLoadECSMgmtURL(t *testing.T) {
@@ -132,5 +133,69 @@ func TestValidateECSMgmtURLRejectsUnsafeForms(t *testing.T) {
 				t.Error("validation error echoed the configured URL")
 			}
 		})
+	}
+}
+
+func setValidEnvironment(t *testing.T) {
+	t.Helper()
+	for key, value := range map[string]string{
+		"ECS_MGMT_URL":            "https://ecs.example.com:4443",
+		"ECS_NAMESPACE":           "prod-ns",
+		"ECS_USERNAME":            "ecs-usage",
+		"ECS_PASSWORD":            "credential",
+		"ECS_SIZEUNIT":            "KB",
+		"ECS_POLL_INTERVAL":       "15m",
+		"ECS_ACTIVITY_WINDOW":     "24h",
+		"ECS_ACTIVITY_RETENTION":  "336h",
+		"ECS_TLS_INSECURE":        "false",
+		"ECS_HTTP_TIMEOUT":        "60s",
+		"DATABASE_DSN":            "file:test.db",
+		"DATABASE_ENGINE":         "sqlite",
+		"BASE_PATH":               "/",
+		"PHOENIX_EXTENSION_ID":    "ecs-phoenix-ext",
+		"UI_TOKEN":                "",
+		"PHOENIX_IDENTITY_SECRET": "",
+		"ALLOW_ANONYMOUS_READ":    "false",
+	} {
+		t.Setenv(key, value)
+	}
+}
+
+func TestLoadRequiresAuthenticationByDefault(t *testing.T) {
+	setValidEnvironment(t)
+	_, err := Load()
+	if err == nil || !strings.Contains(err.Error(), "set UI_TOKEN or PHOENIX_IDENTITY_SECRET") {
+		t.Fatalf("Load error = %v, want missing authenticator error", err)
+	}
+}
+
+func TestLoadAcceptsConfiguredAuthentication(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		key   string
+		value string
+	}{
+		{"ui token", "UI_TOKEN", "test-ui-token"},
+		{"phoenix identity", "PHOENIX_IDENTITY_SECRET", "0123456789abcdef0123456789abcdef"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			setValidEnvironment(t)
+			t.Setenv(tc.key, tc.value)
+			if _, err := Load(); err != nil {
+				t.Fatalf("Load: %v", err)
+			}
+		})
+	}
+}
+
+func TestLoadAllowsExplicitDevelopmentAnonymousRead(t *testing.T) {
+	setValidEnvironment(t)
+	t.Setenv("ALLOW_ANONYMOUS_READ", "true")
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if !cfg.AllowAnonymousRead {
+		t.Fatal("ALLOW_ANONYMOUS_READ was not preserved")
 	}
 }

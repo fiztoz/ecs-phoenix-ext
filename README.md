@@ -132,6 +132,7 @@ read -rs ECS_PASSWORD; export ECS_PASSWORD        # from your secret store
 export DATABASE_DSN="file:./ecs-phoenix-ext.db"
 export BASE_PATH=/                                # serve at / for go run
 export LISTEN_ADDR=:8080                          # default is :80
+export ALLOW_ANONYMOUS_READ=true                  # local development only
 
 make run
 # dashboard: http://localhost:8080/
@@ -177,9 +178,10 @@ no live-ECS smoke suite in this repo.
 | `DATABASE_ENGINE` | no | inferred | `mariadb` or `sqlite` |
 | `BASE_PATH` | no | `/storage` | Path prefix behind Ingress `/storage` |
 | `PUBLIC_URL` | no | — | Optional absolute URL for logs |
-| `UI_TOKEN` | no | empty | If set, dashboard/API require `Authorization: Bearer …` or a `ui_token` query parameter. A valid credential is exchanged for an HttpOnly `SameSite=Lax` session cookie (`ecs_ui_session`, scoped to `BASE_PATH`) carrying an opaque random session id — never the credential itself — backed by an in-memory store (single-replica deployment; sessions are lost on restart, so relaunch via Phoenix to re-issue one, or use the Bearer header). This is what makes the Phoenix iframe flow work end-to-end. Empty means the UI is open to anyone who can reach it. Health stays open either way |
+| `UI_TOKEN` | one authenticator required | empty | If set, dashboard/API require `Authorization: Bearer …` or a `ui_token` query parameter. A valid credential is exchanged for an HttpOnly `SameSite=Lax` session cookie (`ecs_ui_session`, scoped to `BASE_PATH`) carrying an opaque random session id — never the credential itself — backed by an in-memory store (single-replica deployment; sessions are lost on restart, so relaunch via Phoenix to re-issue one, or use the Bearer header). This is what makes the Phoenix iframe flow work end-to-end. Health stays open |
 | `UI_COOKIE_SECURE` | no | `false` | Set `Secure` on the `ecs_ui_session` cookie; enable behind TLS Ingress, leave false for plain-HTTP local dev |
-| `PHOENIX_IDENTITY_SECRET` | no | empty | HS256 secret (≥ 32 bytes) shared with the Phoenix extension gateway, used to verify `X-Phoenix-Identity` on `/api/v1` and `/mcp`. Empty refuses that header. See [Programmatic API and MCP](#programmatic-api-and-mcp) |
+| `PHOENIX_IDENTITY_SECRET` | one authenticator required | empty | HS256 secret (≥ 32 bytes) shared with the Phoenix extension gateway, used to verify `X-Phoenix-Identity` on dashboard, `/api/v1`, and `/mcp` routes. Empty refuses that header. See [Programmatic API and MCP](#programmatic-api-and-mcp) |
+| `ALLOW_ANONYMOUS_READ` | no | `false` | Development-only opt-in for unauthenticated telemetry when neither authenticator is configured. Never enable on an ingress deployment |
 | `PHOENIX_EXTENSION_ID` | no | `ecs-phoenix-ext` | The `aud` the gateway must sign for: this extension's id in Phoenix's catalog |
 | `LOG_LEVEL` | no | `info` | slog level |
 
@@ -312,7 +314,8 @@ movement only, so it does not report a GET-heavy bucket as unused. Every
 2. `UI_TOKEN` set → `Authorization: Bearer` or the `ecs_ui_session` cookie
    (an opaque in-memory session id from a hand-off, not the token itself)
    grants `read`. Query parameters are not accepted on these routes.
-3. Neither variable set → open `read`, like `/api/buckets`.
+3. Neither variable set → startup fails closed. Local development can
+   explicitly set `ALLOW_ANONYMOUS_READ=true` to restore open read access.
 
 If only `PHOENIX_IDENTITY_SECRET` is set, direct calls that do not come
 through the gateway are refused.

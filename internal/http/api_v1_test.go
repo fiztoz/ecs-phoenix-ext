@@ -16,15 +16,16 @@ import (
 
 const idSecret = "0123456789abcdef0123456789abcdef"
 
-func newIdentityServer(t *testing.T, uiToken string, withIdentity bool) *Server {
+func newIdentityServer(t *testing.T, uiToken string, withIdentity, allowAnonymous bool) *Server {
 	t.Helper()
 	deps := Deps{
-		Namespace: "prod-ns",
-		BasePath:  "/storage",
-		UIToken:   uiToken,
-		Snapshots: &fakeSnap{snap: activitySnapshot(), th: time.Hour},
-		Store:     store.NewMem(),
-		Log:       slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Namespace:          "prod-ns",
+		BasePath:           "/storage",
+		UIToken:            uiToken,
+		AllowAnonymousRead: allowAnonymous,
+		Snapshots:          &fakeSnap{snap: activitySnapshot(), th: time.Hour},
+		Store:              store.NewMem(),
+		Log:                slog.New(slog.NewTextHandler(io.Discard, nil)),
 	}
 	if withIdentity {
 		v, err := identity.NewVerifier(idSecret, "ecs-phoenix-ext")
@@ -50,23 +51,25 @@ func TestV1AuthMatrix(t *testing.T) {
 		name         string
 		uiToken      string
 		withIdentity bool
+		allowAnon    bool
 		header       map[string]string
 		want         int
 	}{
-		{"open when nothing configured", "", false, nil, 200},
-		{"identity header without secret is refused", "", false,
+		{"closed when nothing configured", "", false, false, nil, 401},
+		{"explicit development anonymous read", "", false, true, nil, 200},
+		{"identity header without secret is refused", "", false, false,
 			map[string]string{identity.Header: phoenixToken("read")}, 401},
-		{"ui token required", "tok", false, nil, 401},
-		{"ui token bearer", "tok", false, map[string]string{"Authorization": "Bearer tok"}, 200},
-		{"identity only: direct call refused", "", true, nil, 401},
-		{"identity read", "", true, map[string]string{identity.Header: phoenixToken("read")}, 200},
-		{"identity without read scope", "", true, map[string]string{identity.Header: phoenixToken("write")}, 403},
-		{"bad identity never falls back to ui token", "tok", true,
+		{"ui token required", "tok", false, false, nil, 401},
+		{"ui token bearer", "tok", false, false, map[string]string{"Authorization": "Bearer tok"}, 200},
+		{"identity only: direct call refused", "", true, false, nil, 401},
+		{"identity read", "", true, false, map[string]string{identity.Header: phoenixToken("read")}, 200},
+		{"identity without read scope", "", true, false, map[string]string{identity.Header: phoenixToken("write")}, 403},
+		{"bad identity never falls back to ui token", "tok", true, false,
 			map[string]string{identity.Header: "garbage", "Authorization": "Bearer tok"}, 401},
-		{"ui token still works next to identity", "tok", true, map[string]string{"Authorization": "Bearer tok"}, 200},
+		{"ui token still works next to identity", "tok", true, false, map[string]string{"Authorization": "Bearer tok"}, 200},
 	}
 	for _, tc := range cases {
-		s := newIdentityServer(t, tc.uiToken, tc.withIdentity)
+		s := newIdentityServer(t, tc.uiToken, tc.withIdentity, tc.allowAnon)
 		req := httptest.NewRequest(http.MethodGet, "/storage/api/v1/namespace", nil)
 		for k, v := range tc.header {
 			req.Header.Set(k, v)
@@ -79,8 +82,21 @@ func TestV1AuthMatrix(t *testing.T) {
 	}
 }
 
+func TestUIAcceptsPhoenixIdentity(t *testing.T) {
+	s := newIdentityServer(t, "", true, false)
+	for _, path := range []string{"/storage/", "/storage/wallboard", "/storage/api/buckets"} {
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		req.Header.Set(identity.Header, phoenixToken(identity.ScopeRead))
+		rr := httptest.NewRecorder()
+		s.Handler().ServeHTTP(rr, req)
+		if rr.Code != http.StatusOK {
+			t.Errorf("identity-authenticated GET %s = %d, want 200", path, rr.Code)
+		}
+	}
+}
+
 func TestV1WhoAmIEchoesPhoenixIdentity(t *testing.T) {
-	s := newIdentityServer(t, "", true)
+	s := newIdentityServer(t, "", true, false)
 	req := httptest.NewRequest(http.MethodGet, "/storage/api/v1/whoami", nil)
 	req.Header.Set(identity.Header, phoenixToken("read"))
 	rr := httptest.NewRecorder()
@@ -99,7 +115,7 @@ func TestV1WhoAmIEchoesPhoenixIdentity(t *testing.T) {
 }
 
 func TestV1Endpoints(t *testing.T) {
-	s := newIdentityServer(t, "", false)
+	s := newIdentityServer(t, "", false, true)
 	get := func(path string) (int, map[string]any) {
 		rr := httptest.NewRecorder()
 		s.Handler().ServeHTTP(rr, httptest.NewRequest(http.MethodGet, path, nil))
@@ -143,21 +159,22 @@ func TestDashboardGuideFollowsAccessMode(t *testing.T) {
 		name         string
 		uiToken      string
 		withIdentity bool
+		allowAnon    bool
 		want, reject []string
 	}{
-		{"open", "", false,
+		{"open", "", false, true,
 			[]string{`id="guide"`, "API &amp; MCP", "/storage/mcp", ">open<"},
 			[]string{"ApiKey", "shared token"}},
-		{"ui token", "s3cret-ui-token", false,
+		{"ui token", "s3cret-ui-token", false, false,
 			[]string{"Bearer $ECS_UI_TOKEN", "shared token"},
 			[]string{"s3cret-ui-token", "ApiKey"}},
-		{"phoenix gateway", "s3cret-ui-token", true,
+		{"phoenix gateway", "s3cret-ui-token", true, false,
 			[]string{"/api/extensions/ecs-phoenix-ext/call/mcp", "ApiKey $PHOENIX_API_KEY", "per-user",
 				"/api/extensions/ecs-phoenix-ext/call/api/v1/buckets"},
 			[]string{"s3cret-ui-token"}},
 	}
 	for _, tc := range cases {
-		s := newIdentityServer(t, tc.uiToken, tc.withIdentity)
+		s := newIdentityServer(t, tc.uiToken, tc.withIdentity, tc.allowAnon)
 		s.deps.ExtensionID = "ecs-phoenix-ext"
 		req := httptest.NewRequest(http.MethodGet, "/storage/", nil)
 		req.Header.Set("Authorization", "Bearer "+tc.uiToken)

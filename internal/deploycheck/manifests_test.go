@@ -61,6 +61,30 @@ func TestReadinessProbeIsServingNotDependencyHealth(t *testing.T) {
 	}
 }
 
+func TestReferenceDeploymentRequiresUIToken(t *testing.T) {
+	body := repoFile(t, "deploy/manifests/deployment.yaml")
+	marker := "            - name: UI_TOKEN"
+	start := strings.Index(body, marker)
+	if start < 0 {
+		t.Fatal("reference deployment must configure UI_TOKEN")
+	}
+	block := body[start:]
+	if end := strings.Index(block[len(marker):], "\n            - name:"); end >= 0 {
+		block = block[:len(marker)+end]
+	}
+	for _, required := range []string{"valueFrom:", "secretKeyRef:", "name: ecs-phoenix-ext", "key: ui-token"} {
+		if !strings.Contains(block, required) {
+			t.Fatalf("UI_TOKEN entry missing %q", required)
+		}
+	}
+	if strings.Contains(block, "optional: true") {
+		t.Fatal("reference deployment must not make the UI token Secret optional")
+	}
+	if strings.Contains(body, "- name: ALLOW_ANONYMOUS_READ") {
+		t.Fatal("reference deployment must not enable anonymous development mode")
+	}
+}
+
 func TestGrantsDoNotUseTablePrefixWildcard(t *testing.T) {
 	for _, rel := range []string{"README.md", "deploy/grants.sql"} {
 		for _, line := range strings.Split(repoFile(t, rel), "\n") {

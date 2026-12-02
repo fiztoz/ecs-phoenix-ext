@@ -50,9 +50,16 @@ spec:
                   key: dsn
             - name: BASE_PATH
               value: /storage
-            # Optional: verifies X-Phoenix-Identity from the Phoenix
-            # extension gateway on /api/v1 and /mcp. Same value as the
-            # gateway's signing secret for this extension.
+            # Required by this reference deployment. Use the same value for
+            # Phoenix extensions[].uiToken so the gated iframe hand-off and
+            # direct API clients authenticate consistently.
+            - name: UI_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: ecs-phoenix-ext
+                  key: ui-token
+            # Optional additional per-user authentication from the Phoenix
+            # extension gateway. Same value as the gateway's signing secret.
             - name: PHOENIX_IDENTITY_SECRET
               valueFrom:
                 secretKeyRef:
