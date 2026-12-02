@@ -42,9 +42,20 @@ spec:
     #   ports:
     #     - protocol: TCP
     #       port: 3307
-    - to: [] # DNS
+    # Standard kube-dns/CoreDNS deployment. Keep the namespace and pod
+    # selectors in the same peer so both must match.
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
       ports:
         - protocol: UDP
           port: 53
         - protocol: TCP
           port: 53
+    # If the cluster uses NodeLocal DNSCache, replace the selector peer above
+    # with one ipBlock for the exact localDnsIp /32 from the node-local-dns
+    # ConfigMap. Never use an empty destination list or a broad link-local CIDR.
