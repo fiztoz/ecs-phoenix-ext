@@ -55,6 +55,19 @@ ECS_SIZEUNIT="${ECS_SIZEUNIT:-KB}"
 ECS_MAX_PAGES="${ECS_MAX_PAGES:-100}"
 ECS_MGMT_URL="${ECS_MGMT_URL%/}"
 
+case "$ECS_MGMT_URL" in
+  https://*) ;;
+  *) echo "ecs-metering-snapshot: ECS_MGMT_URL must be an absolute HTTPS URL" >&2; exit 2 ;;
+esac
+case "$ECS_MGMT_URL" in
+  *'?'*|*'#'*) echo "ecs-metering-snapshot: ECS_MGMT_URL must not contain a query or fragment" >&2; exit 2 ;;
+esac
+ecs_authority="${ECS_MGMT_URL#https://}"
+ecs_authority="${ecs_authority%%/*}"
+case "$ecs_authority" in
+  ""|*@*|:*) echo "ecs-metering-snapshot: ECS_MGMT_URL must include a host and no userinfo" >&2; exit 2 ;;
+esac
+
 if [ -z "${ECS_PASSWORD:-}" ]; then
   if [ -t 0 ]; then
     printf 'ECS_PASSWORD for %s: ' "$ECS_USERNAME" >&2
@@ -82,6 +95,8 @@ trap 'rm -f "$CFG"; trap - TERM; kill -TERM $$' TERM
 # credential line (basic auth for /login, the token header afterwards).
 write_cfg() {
   : > "$CFG"
+  # Keep both initial requests and any future redirects on HTTPS.
+  printf 'proto = "=https"\nproto-redir = "=https"\n' >> "$CFG"
   if [ -n "${ECS_TLS_CA_FILE:-}" ]; then
     [ -r "$ECS_TLS_CA_FILE" ] || { echo "ecs-metering-snapshot: cannot read ECS_TLS_CA_FILE=$ECS_TLS_CA_FILE" >&2; exit 2; }
     printf 'cacert = "%s"\n' "$ECS_TLS_CA_FILE" >> "$CFG"

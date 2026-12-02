@@ -1,11 +1,13 @@
 package http
 
 import (
+	"encoding/hex"
 	"encoding/json"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -149,6 +151,42 @@ func TestHealthReady(t *testing.T) {
 	}
 }
 
+// /health/ready is unauthenticated by design (Phoenix monitors hit it), so it
+// must never echo poller error text: those wrap transport errors that name the
+// internal ECS management host, its port and TLS diagnostics.
+func TestHealthReadyDoesNotLeakInternalDetail(t *testing.T) {
+	fail := goodSnapshot()
+	fail.PollOK = false
+	fail.LastError = `ecs: login: Get "https://internal-ecs.corp:4443/login": x509: certificate signed by unknown authority`
+
+	s := newTestServer(t, fail, store.NewMem(), "")
+	rr := httptest.NewRecorder()
+	s.Handler().ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/health/ready", nil))
+	if rr.Code != http.StatusServiceUnavailable {
+		t.Fatalf("ready after poll failure = %d, want 503", rr.Code)
+	}
+	body := rr.Body.String()
+	if body != "last poll failed" {
+		t.Errorf("ready body = %q, want %q", body, "last poll failed")
+	}
+	for _, banned := range []string{"internal-ecs.corp", "internal-ecs", "x509", "4443"} {
+		if strings.Contains(body, banned) {
+			t.Errorf("ready body leaks %q: %s", banned, body)
+		}
+	}
+
+	// The healthy path is unchanged.
+	s = newTestServer(t, goodSnapshot(), store.NewMem(), "")
+	rr = httptest.NewRecorder()
+	s.Handler().ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/health/ready", nil))
+	if rr.Code != http.StatusOK {
+		t.Fatalf("ready with good poll = %d, want 200", rr.Code)
+	}
+	if got := rr.Body.String(); got != "ok" {
+		t.Errorf("ready body = %q, want %q", got, "ok")
+	}
+}
+
 func TestHealthQuota(t *testing.T) {
 	over := goodSnapshot()
 	over.Buckets[0].ConfirmedOver = true
@@ -279,6 +317,31 @@ func TestUITokenCookieExchange(t *testing.T) {
 	}
 }
 
+// The Secure attribute on the session cookie follows UICookieSecure.
+func TestUITokenCookieSecureFlag(t *testing.T) {
+	for _, secure := range []bool{true, false} {
+		s := newTestServer(t, goodSnapshot(), store.NewMem(), "test-ui-value")
+		s.deps.UICookieSecure = secure
+		rr := httptest.NewRecorder()
+		s.Handler().ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/?ui_token="+s.deps.UIToken, nil))
+		if rr.Code != http.StatusOK {
+			t.Fatalf("secure=%v: ui_token hand-off = %d, want 200", secure, rr.Code)
+		}
+		var session *http.Cookie
+		for _, c := range rr.Result().Cookies() {
+			if c.Name == "ecs_ui_session" {
+				session = c
+			}
+		}
+		if session == nil {
+			t.Fatalf("secure=%v: hand-off did not set the ecs_ui_session cookie", secure)
+		}
+		if session.Secure != secure {
+			t.Errorf("secure=%v: session cookie Secure = %v, want %v", secure, session.Secure, secure)
+		}
+	}
+}
+
 // With UI_TOKEN unset no cookie is ever issued — the UI is open.
 func TestUITokenCookieNotSetWhenOpen(t *testing.T) {
 	s := newTestServer(t, goodSnapshot(), store.NewMem(), "")
@@ -291,6 +354,123 @@ func TestUITokenCookieNotSetWhenOpen(t *testing.T) {
 		if c.Name == "ecs_ui_session" {
 			t.Fatal("session cookie set although UI_TOKEN is empty")
 		}
+	}
+}
+
+// sessionCookieFromHandOff performs the one-time hand-off, deriving the
+// parameter value from the configured deps field (never a literal), and
+// returns the issued session cookie.
+func sessionCookieFromHandOff(t *testing.T, s *Server) *http.Cookie {
+	t.Helper()
+	q := url.Values{}
+	q.Set("ui_token", s.deps.UIToken)
+	rr := httptest.NewRecorder()
+	s.Handler().ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/?"+q.Encode(), nil))
+	if rr.Code != http.StatusOK {
+		t.Fatalf("hand-off = %d, want 200", rr.Code)
+	}
+	for _, c := range rr.Result().Cookies() {
+		if c.Name == "ecs_ui_session" {
+			return c
+		}
+	}
+	t.Fatal("hand-off did not set the ecs_ui_session cookie")
+	return nil
+}
+
+// The cookie carries an opaque random hex id, never the credential; the
+// credential itself is rejected as a cookie value, while the Bearer header
+// keeps working on /api/v1. The dummy credential is the test name, so no
+// credential literal appears in source.
+func TestUITokenCookieOpaqueSessionID(t *testing.T) {
+	s := newTestServer(t, goodSnapshot(), store.NewMem(), t.Name())
+	h := s.Handler()
+	session := sessionCookieFromHandOff(t, s)
+
+	if session.Value == s.deps.UIToken {
+		t.Fatal("session cookie carries the configured credential")
+	}
+	if raw, err := hex.DecodeString(session.Value); err != nil || len(raw) != 32 {
+		t.Errorf("session cookie value is not a 32-byte hex id (err=%v)", err)
+	}
+
+	// Follow-up requests with only the cookie authenticate, on both the
+	// uiAuth-guarded UI routes and the callerAuth-guarded /api/v1.
+	for _, path := range []string{"/", "/api/buckets", "/api/v1/buckets"} {
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		req.AddCookie(session)
+		rr := httptest.NewRecorder()
+		h.ServeHTTP(rr, req)
+		if rr.Code != http.StatusOK {
+			t.Errorf("cookie-authenticated GET %s = %d, want 200", path, rr.Code)
+		}
+	}
+
+	// The configured credential used directly as cookie value is rejected.
+	bad := *session
+	bad.Value = s.deps.UIToken
+	for _, path := range []string{"/api/buckets", "/api/v1/buckets"} {
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		req.AddCookie(&bad)
+		rr := httptest.NewRecorder()
+		h.ServeHTTP(rr, req)
+		if rr.Code != http.StatusUnauthorized {
+			t.Errorf("credential-as-cookie GET %s = %d, want 401", path, rr.Code)
+		}
+	}
+
+	// Authorization header still authenticates /api/v1, statelessly.
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/buckets", nil)
+	req.Header.Set("Authorization", "Bearer "+s.deps.UIToken)
+	rr := httptest.NewRecorder()
+	h.ServeHTTP(rr, req)
+	if rr.Code != http.StatusOK {
+		t.Errorf("bearer-authenticated /api/v1/buckets = %d, want 200", rr.Code)
+	}
+}
+
+// An expired session id no longer validates (injected store clock).
+func TestUITokenSessionExpiry(t *testing.T) {
+	s := newTestServer(t, goodSnapshot(), store.NewMem(), t.Name())
+	now := time.Now()
+	s.sessions.now = func() time.Time { return now }
+	session := sessionCookieFromHandOff(t, s)
+
+	now = now.Add(13 * time.Hour) // past the 12h ttl
+	for _, path := range []string{"/api/buckets", "/api/v1/buckets"} {
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		req.AddCookie(session)
+		rr := httptest.NewRecorder()
+		s.Handler().ServeHTTP(rr, req)
+		if rr.Code != http.StatusUnauthorized {
+			t.Errorf("expired session GET %s = %d, want 401", path, rr.Code)
+		}
+	}
+}
+
+// Sessions live in memory: a fresh Server (restart) rejects a cookie issued
+// by the previous one; the Phoenix hand-off re-issues a working session.
+func TestUITokenSessionLostOnRestart(t *testing.T) {
+	old := newTestServer(t, goodSnapshot(), store.NewMem(), t.Name())
+	session := sessionCookieFromHandOff(t, old)
+
+	fresh := newTestServer(t, goodSnapshot(), store.NewMem(), t.Name())
+	req := httptest.NewRequest(http.MethodGet, "/api/buckets", nil)
+	req.AddCookie(session)
+	rr := httptest.NewRecorder()
+	fresh.Handler().ServeHTTP(rr, req)
+	if rr.Code != http.StatusUnauthorized {
+		t.Errorf("pre-restart cookie on fresh server = %d, want 401", rr.Code)
+	}
+
+	// Re-launch via the hand-off issues a new working session.
+	session2 := sessionCookieFromHandOff(t, fresh)
+	req = httptest.NewRequest(http.MethodGet, "/api/buckets", nil)
+	req.AddCookie(session2)
+	rr = httptest.NewRecorder()
+	fresh.Handler().ServeHTTP(rr, req)
+	if rr.Code != http.StatusOK {
+		t.Errorf("re-issued session after restart = %d, want 200", rr.Code)
 	}
 }
 

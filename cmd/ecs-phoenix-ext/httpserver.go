@@ -23,6 +23,7 @@ func newHTTPServer(cfg *config.Config, p *poller.Poller, st store.Store, log *sl
 		Log:       log,
 	}
 	deps.UIToken = cfg.UIToken
+	deps.UICookieSecure = cfg.UICookieSecure
 	deps.Version = version
 	deps.ExtensionID = cfg.PhoenixExtensionID
 	if cfg.PhoenixIdentitySecret != "" {

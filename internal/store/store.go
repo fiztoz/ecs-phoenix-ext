@@ -41,14 +41,19 @@ func Observed(known bool, bytes *int64) ObservedLimit {
 
 // StateRow is one durable bucket observation plus hysteresis counters.
 type StateRow struct {
-	Namespace     string
-	Bucket        string
-	UsedBytes     int64
-	Objects       int64
-	MPUBytes      int64
-	MPUParts      int64      // in-flight incomplete multipart parts at observation time
-	UptodateTill  *time.Time // nil when ECS omitted it
-	PolledAt      time.Time
+	Namespace    string
+	Bucket       string
+	UsedBytes    int64
+	Objects      int64
+	MPUBytes     int64
+	MPUParts     int64      // in-flight incomplete multipart parts at observation time
+	UptodateTill *time.Time // nil when ECS omitted it
+	PolledAt     time.Time
+	// BaselineAt is the activity diff baseline's own observation time. On
+	// quiet polls the poller holds an older baseline than the latest
+	// observation, so this can precede PolledAt; nil on legacy rows means
+	// "no recorded baseline" and seeders fall back to PolledAt.
+	BaselineAt    *time.Time
 	OverStreak    int
 	ConfirmedOver bool
 	LastError     string

@@ -131,9 +131,10 @@ export ECS_USERNAME=ecs-usage
 read -rs ECS_PASSWORD; export ECS_PASSWORD        # from your secret store
 export DATABASE_DSN="file:./ecs-phoenix-ext.db"
 export BASE_PATH=/                                # serve at / for go run
+export LISTEN_ADDR=:8080                          # default is :80
 
 make run
-# dashboard: http://localhost:8080/   (LISTEN_ADDR=:8080 for local)
+# dashboard: http://localhost:8080/
 # wallboard: http://localhost:8080/wallboard
 ```
 
@@ -152,8 +153,8 @@ make test    # fixtures only; no live ECS needed
 make vet
 ```
 
-Live-ECS smoke tests are optional and guarded by `ECS_MGMT_URL` in the env;
-default CI runs fixture tests only.
+Tests are fixture-only (`make test`); they never contact a live ECS. There is
+no live-ECS smoke suite in this repo.
 
 ## Environment
 
@@ -176,7 +177,8 @@ default CI runs fixture tests only.
 | `DATABASE_ENGINE` | no | inferred | `mariadb` or `sqlite` |
 | `BASE_PATH` | no | `/storage` | Path prefix behind Ingress `/storage` |
 | `PUBLIC_URL` | no | — | Optional absolute URL for logs |
-| `UI_TOKEN` | no | empty | If set, dashboard/API/forms require `Authorization: Bearer …` or a `ui_token` query/form parameter. A valid credential is exchanged for an HttpOnly `SameSite=Lax` session cookie (`ecs_ui_session`, scoped to `BASE_PATH`) so the extension's own links and form posts keep working — this is what makes the Phoenix iframe flow work end-to-end. Empty means the UI is open to anyone who can reach it. Health stays open either way |
+| `UI_TOKEN` | no | empty | If set, dashboard/API require `Authorization: Bearer …` or a `ui_token` query parameter. A valid credential is exchanged for an HttpOnly `SameSite=Lax` session cookie (`ecs_ui_session`, scoped to `BASE_PATH`) carrying an opaque random session id — never the credential itself — backed by an in-memory store (single-replica deployment; sessions are lost on restart, so relaunch via Phoenix to re-issue one, or use the Bearer header). This is what makes the Phoenix iframe flow work end-to-end. Empty means the UI is open to anyone who can reach it. Health stays open either way |
+| `UI_COOKIE_SECURE` | no | `false` | Set `Secure` on the `ecs_ui_session` cookie; enable behind TLS Ingress, leave false for plain-HTTP local dev |
 | `PHOENIX_IDENTITY_SECRET` | no | empty | HS256 secret (≥ 32 bytes) shared with the Phoenix extension gateway, used to verify `X-Phoenix-Identity` on `/api/v1` and `/mcp`. Empty refuses that header. See [Programmatic API and MCP](#programmatic-api-and-mcp) |
 | `PHOENIX_EXTENSION_ID` | no | `ecs-phoenix-ext` | The `aud` the gateway must sign for: this extension's id in Phoenix's catalog |
 | `LOG_LEVEL` | no | `info` | slog level |
@@ -241,8 +243,13 @@ Phoenix embeds the dashboard in an iframe via its gated
 `GET /api/extensions/{id}/frame` endpoint. When the Phoenix chart sets
 `extensions[].uiToken` (rendered into Phoenix's `PHOENIX_EXTENSIONS`
 Secret), the redirect arrives once as `{base}/?ui_token=…`; this server
-swaps it for the `ecs_ui_session` cookie, and the wallboard link and quota
-forms then work without the token reappearing in URLs. Only users holding
+swaps it for the `ecs_ui_session` cookie, and the wallboard link and
+subsequent navigations then work without the token reappearing in URLs. The
+cookie carries an opaque random session id, not the credential; sessions
+live in an in-memory store suited to the single-replica deployment. A
+restart drops them: a pre-restart cookie stops validating and the user
+re-launches via Phoenix (the hand-off re-issues a session) or sends the
+Authorization header, which is stateless and unaffected. Only users holding
 Phoenix's `can_view_extensions` capability ever receive the redirect. Note
 that direct navigation to `{base}/` with `UI_TOKEN` set still requires the
 Bearer header or token parameter — this extension authenticates itself;
@@ -303,6 +310,7 @@ movement only, so it does not report a GET-heavy bucket as unused. Every
    A bad header, or one arriving while no secret is set, is a 401. It never
    falls back to the UI token.
 2. `UI_TOKEN` set → `Authorization: Bearer` or the `ecs_ui_session` cookie
+   (an opaque in-memory session id from a hand-off, not the token itself)
    grants `read`. Query parameters are not accepted on these routes.
 3. Neither variable set → open `read`, like `/api/buckets`.
 

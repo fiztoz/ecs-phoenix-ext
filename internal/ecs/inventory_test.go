@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
 )
 
@@ -284,5 +285,273 @@ func TestRealNamespaceXMLShape(t *testing.T) {
 	}
 	if m2.HasDefaultBucketBlock {
 		t.Errorf("default -1 must stay unset: %+v", m2)
+	}
+}
+
+// TestQuotaThresholdInvalidVsUnset distinguishes documented unset values
+// (0 / -1 / missing → quota off, HasBlock/HasNotify false) from present
+// positive thresholds that cannot be represented in int64 bytes: those
+// must fail the parse, not silently clear a quota (and thereby an alarm).
+func TestQuotaThresholdInvalidVsUnset(t *testing.T) {
+	const gib = 1024 * 1024 * 1024
+	cases := []struct {
+		name       string
+		block      string // raw GiB threshold; "" = field absent
+		notify     string
+		wantErr    bool
+		wantBlock  int64 // bytes; 0 = unset
+		wantNotify int64
+	}{
+		{name: "overflow block", block: "1e13", wantErr: true},
+		{name: "overflow notify", notify: "1e13", wantErr: true},
+		{name: "unset -1", block: "-1", notify: "-1"},
+		{name: "unset 0", block: "0", notify: "0"},
+		{name: "absent"},
+		{name: "normal", block: "128", notify: "1024", wantBlock: 128 * gib, wantNotify: 1024 * gib},
+	}
+	jf := func(k, v string) string {
+		if v == "" {
+			return ""
+		}
+		return `, "` + k + `": ` + v
+	}
+	xf := func(tag, v string) string {
+		if v == "" {
+			return ""
+		}
+		return "<" + tag + ">" + v + "</" + tag + ">"
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			bodies := []struct{ label, body, ct string }{
+				{"bucket JSON", `{"object_bucket":[{"name":"b1","namespace":"ns"` +
+					jf("block_size", tc.block) + jf("notification_size", tc.notify) + `}]}`, "application/json"},
+				{"bucket XML", `<object_buckets><object_bucket><name>b1</name><namespace>ns</namespace>` +
+					xf("block_size", tc.block) + xf("notification_size", tc.notify) + `</object_bucket></object_buckets>`, "application/xml"},
+				{"namespace JSON", `{"name":"ns","id":"ns"` +
+					jf("block_size", tc.block) + jf("notification_size", tc.notify) + `}`, "application/json"},
+				{"namespace XML", `<namespace><name>ns</name><id>ns</id>` +
+					xf("blockSize", tc.block) + xf("notificationSize", tc.notify) + `</namespace>`, "application/xml"},
+			}
+			for _, b := range bodies {
+				t.Run(b.label, func(t *testing.T) {
+					var hasBlock, hasNotify bool
+					var block, notify int64
+					if strings.HasPrefix(b.label, "bucket") {
+						metas, _, err := ParseBucketList([]byte(b.body), b.ct)
+						if tc.wantErr {
+							if err == nil {
+								t.Fatalf("want parse error for unrepresentable threshold, got metas %+v", metas)
+							}
+							return
+						}
+						if err != nil {
+							t.Fatalf("parse: %v", err)
+						}
+						if len(metas) != 1 {
+							t.Fatalf("metas = %d, want 1", len(metas))
+						}
+						hasBlock, hasNotify = metas[0].HasBlock, metas[0].HasNotify
+						block, notify = metas[0].BlockSize, metas[0].NotificationSize
+					} else {
+						m, err := ParseNamespaceMeta([]byte(b.body), b.ct)
+						if tc.wantErr {
+							if err == nil {
+								t.Fatalf("want parse error for unrepresentable threshold, got meta %+v", m)
+							}
+							return
+						}
+						if err != nil {
+							t.Fatalf("parse: %v", err)
+						}
+						hasBlock, hasNotify = m.HasBlock, m.HasNotify
+						block, notify = m.BlockSize, m.NotificationSize
+					}
+					if hasBlock != (tc.wantBlock > 0) || block != tc.wantBlock {
+						t.Errorf("block = %d/%v, want %d/%v", block, hasBlock, tc.wantBlock, tc.wantBlock > 0)
+					}
+					if hasNotify != (tc.wantNotify > 0) || notify != tc.wantNotify {
+						t.Errorf("notify = %d/%v, want %d/%v", notify, hasNotify, tc.wantNotify, tc.wantNotify > 0)
+					}
+				})
+			}
+		})
+	}
+}
+
+// TestQuotaThresholdNonNumericVsUnset pins presence-aware threshold parsing:
+// a present non-numeric value (e.g. "abc" or "0 GiB") must fail enrichment
+// instead of being silently skipped as unset (quota off, which could clear a
+// confirmed alarm). Absent fields and empty strings/elements stay unset, as do 0/-1.
+func TestQuotaThresholdNonNumericVsUnset(t *testing.T) {
+	const gib = 1024 * 1024 * 1024
+	cases := []struct {
+		name       string
+		block      string // threshold text; fields omitted unless present
+		notify     string
+		present    bool
+		wantErr    bool
+		wantBlock  int64 // bytes; 0 = unset
+		wantNotify int64
+	}{
+		{name: "non-numeric block", block: "abc", present: true, wantErr: true},
+		{name: "non-numeric notify", notify: "abc", present: true, wantErr: true},
+		{name: "trailing text after zero block", block: "0 GiB", present: true, wantErr: true},
+		{name: "trailing text after positive notify", notify: "128junk", present: true, wantErr: true},
+		{name: "empty strings", present: true},
+		{name: "absent"},
+		{name: "unset -1", block: "-1", notify: "-1", present: true},
+		{name: "unset 0", block: "0", notify: "0", present: true},
+		{name: "normal", block: "128", notify: "1024", present: true, wantBlock: 128 * gib, wantNotify: 1024 * gib},
+		{name: "whitespace and exponent", block: " 0.5 ", notify: " 1e2 ", present: true, wantBlock: gib / 2, wantNotify: 100 * gib},
+	}
+	// JSON values are quoted strings (numField's string branch); XML values
+	// are raw element text. Empty present values exercise the empty case.
+	jf := func(k, v string) string { return `, "` + k + `": "` + v + `"` }
+	xf := func(tag, v string) string { return "<" + tag + ">" + v + "</" + tag + ">" }
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			jb, jn, xb, xn := "", "", "", ""
+			if tc.present {
+				jb, jn = jf("block_size", tc.block), jf("notification_size", tc.notify)
+				xb, xn = xf("block_size", tc.block), xf("notification_size", tc.notify)
+			}
+			bodies := []struct{ label, body, ct string }{
+				{"bucket JSON", `{"object_bucket":[{"name":"b1","namespace":"ns"` + jb + jn + `}]}`, "application/json"},
+				{"bucket XML", `<object_buckets><object_bucket><name>b1</name><namespace>ns</namespace>` +
+					xb + xn + `</object_bucket></object_buckets>`, "application/xml"},
+				{"namespace JSON", `{"name":"ns","id":"ns"` + jb + jn + `}`, "application/json"},
+				{"namespace XML", `<namespace><name>ns</name><id>ns</id>` +
+					strings.ReplaceAll(xb, "block_size", "blockSize") +
+					strings.ReplaceAll(xn, "notification_size", "notificationSize") + `</namespace>`, "application/xml"},
+			}
+			for _, b := range bodies {
+				t.Run(b.label, func(t *testing.T) {
+					var hasBlock, hasNotify bool
+					var block, notify int64
+					if strings.HasPrefix(b.label, "bucket") {
+						metas, _, err := ParseBucketList([]byte(b.body), b.ct)
+						if tc.wantErr {
+							if err == nil {
+								t.Fatalf("want parse error for non-numeric threshold, got metas %+v", metas)
+							}
+							return
+						}
+						if err != nil {
+							t.Fatalf("parse: %v", err)
+						}
+						if len(metas) != 1 {
+							t.Fatalf("metas = %d, want 1", len(metas))
+						}
+						hasBlock, hasNotify = metas[0].HasBlock, metas[0].HasNotify
+						block, notify = metas[0].BlockSize, metas[0].NotificationSize
+					} else {
+						m, err := ParseNamespaceMeta([]byte(b.body), b.ct)
+						if tc.wantErr {
+							if err == nil {
+								t.Fatalf("want parse error for non-numeric threshold, got meta %+v", m)
+							}
+							return
+						}
+						if err != nil {
+							t.Fatalf("parse: %v", err)
+						}
+						hasBlock, hasNotify = m.HasBlock, m.HasNotify
+						block, notify = m.BlockSize, m.NotificationSize
+					}
+					if hasBlock != (tc.wantBlock > 0) || block != tc.wantBlock {
+						t.Errorf("block = %d/%v, want %d/%v", block, hasBlock, tc.wantBlock, tc.wantBlock > 0)
+					}
+					if hasNotify != (tc.wantNotify > 0) || notify != tc.wantNotify {
+						t.Errorf("notify = %d/%v, want %d/%v", notify, hasNotify, tc.wantNotify, tc.wantNotify > 0)
+					}
+				})
+			}
+		})
+	}
+
+	// The namespace default bucket block threshold is presence-aware too.
+	t.Run("default bucket block", func(t *testing.T) {
+		defaults := []struct {
+			name    string
+			jsonVal string // raw JSON value
+			xmlVal  string // raw element text
+			wantErr bool
+			want    int64
+		}{
+			{name: "non-numeric", jsonVal: `"abc"`, xmlVal: "abc", wantErr: true},
+			{name: "trailing text", jsonVal: `"0 bytes"`, xmlVal: "0 bytes", wantErr: true},
+			{name: "empty", jsonVal: `""`, xmlVal: ""},
+			{name: "unset -1", jsonVal: `-1`, xmlVal: "-1"},
+			{name: "valid", jsonVal: `134217728`, xmlVal: "134217728", want: 134217728},
+		}
+		for _, d := range defaults {
+			t.Run(d.name, func(t *testing.T) {
+				bodies := []struct{ label, body, ct string }{
+					{"JSON", `{"name":"ns","id":"ns","default_bucket_block_size":` + d.jsonVal + `}`, "application/json"},
+					{"XML", `<namespace><name>ns</name><id>ns</id><default_bucket_block_size>` + d.xmlVal + `</default_bucket_block_size></namespace>`, "application/xml"},
+				}
+				for _, b := range bodies {
+					t.Run(b.label, func(t *testing.T) {
+						m, err := ParseNamespaceMeta([]byte(b.body), b.ct)
+						if d.wantErr {
+							if err == nil {
+								t.Fatalf("want parse error, got %+v", m)
+							}
+							return
+						}
+						if err != nil {
+							t.Fatalf("parse: %v", err)
+						}
+						if m.HasDefaultBucketBlock != (d.want > 0) || m.DefaultBucketBlock != d.want {
+							t.Errorf("default = %d/%v, want %d/%v", m.DefaultBucketBlock, m.HasDefaultBucketBlock, d.want, d.want > 0)
+						}
+					})
+				}
+			})
+		}
+	})
+
+	// JSON null is treated as absent (unset), not as a non-numeric value.
+	t.Run("json null unset", func(t *testing.T) {
+		metas, _, err := ParseBucketList([]byte(`{"object_bucket":[{"name":"b1","block_size":null,"notification_size":null}]}`), "application/json")
+		if err != nil || len(metas) != 1 || metas[0].HasBlock || metas[0].HasNotify {
+			t.Fatalf("bucket null thresholds: err=%v metas=%+v, want unset", err, metas)
+		}
+		m, err := ParseNamespaceMeta([]byte(`{"name":"ns","block_size":null,"notification_size":null,"default_bucket_block_size":null}`), "application/json")
+		if err != nil || m.HasBlock || m.HasNotify || m.HasDefaultBucketBlock {
+			t.Fatalf("namespace null thresholds: err=%v meta=%+v, want unset", err, m)
+		}
+	})
+}
+
+// A repeated non-empty marker means the server is paging anomalously. The
+// loop must stop after the repeat is detected AND report an error: returning
+// the partial bucket list would make omitted buckets look deleted.
+func TestBucketMetasPaginationRepeatMarker(t *testing.T) {
+	var bucketCalls int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/login":
+			w.Header().Set("X-SDS-AUTH-TOKEN", "tok-1")
+			w.WriteHeader(http.StatusOK)
+		case strings.HasPrefix(r.URL.Path, "/object/bucket"):
+			atomic.AddInt32(&bucketCalls, 1)
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprint(w, `{"object_bucket": [
+			  {"name": "b1", "namespace": "ns", "block_size": 10}
+			], "next_marker": "same"}`)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	c := newTestClient(t, srv.URL)
+	if _, err := c.BucketMetas(context.Background(), "prod-ns"); err == nil {
+		t.Fatal("BucketMetas: want error on repeated marker, got nil")
+	}
+	if got := atomic.LoadInt32(&bucketCalls); got != 2 {
+		t.Fatalf("bucket calls = %d, want 2 (repeat marker must stop the loop with an error)", got)
 	}
 }

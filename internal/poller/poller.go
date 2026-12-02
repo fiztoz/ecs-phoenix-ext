@@ -203,9 +203,17 @@ func (p *Poller) seedFromState(rows []store.StateRow, ns []store.NamespaceState)
 			b.UptodateTill = *r.UptodateTill
 		}
 		// The durable observation is also the activity baseline, so the first
-		// poll after a restart still diffs against real previous values.
+		// poll after a restart still diffs against real previous values. A
+		// quiet poll holds an older baseline than the latest observation;
+		// BaselineAt restores that held instant so the next movement is rated
+		// over the whole quiet stretch. Legacy rows (NULL) fall back to
+		// PolledAt.
+		baseAt := r.PolledAt
+		if r.BaselineAt != nil {
+			baseAt = *r.BaselineAt
+		}
 		p.baselines[r.Bucket] = baseline{
-			at:        r.PolledAt,
+			at:        baseAt,
 			objects:   r.Objects,
 			usedBytes: r.UsedBytes,
 			mpuParts:  r.MPUParts,
@@ -433,6 +441,10 @@ func (p *Poller) pollOnce(ctx context.Context) {
 	rows := make([]store.StateRow, 0, len(buckets))
 	for _, bs := range buckets {
 		uptodate := bs.UptodateTill.UTC()
+		// Persist the chosen baseline's own timestamp: on quiet polls it is
+		// the held older instant, not now, so a restart keeps rating the next
+		// movement over the whole quiet stretch.
+		baseAt := newBases[bs.Name].at
 		rows = append(rows, store.StateRow{
 			Namespace:     p.namespace,
 			Bucket:        bs.Name,
@@ -442,13 +454,14 @@ func (p *Poller) pollOnce(ctx context.Context) {
 			MPUParts:      bs.MPUParts,
 			UptodateTill:  &uptodate,
 			PolledAt:      now,
+			BaselineAt:    &baseAt,
 			OverStreak:    bs.OverStreak,
 			ConfirmedOver: bs.ConfirmedOver,
 			Block:         store.Observed(bs.BlockKnown, bs.BlockSize),
 			Notify:        store.Observed(bs.NotifyKnown, bs.NotificationSize),
 		})
 	}
-	if err := p.store.ReplaceObservation(ctx, store.Observation{
+	obs := store.Observation{
 		Namespace: p.namespace,
 		NamespaceState: store.NamespaceState{
 			Namespace:     p.namespace,
@@ -462,8 +475,25 @@ func (p *Poller) pollOnce(ctx context.Context) {
 			Notify:        store.Observed(nsNotifyKnown, nsNotify),
 		},
 		Buckets: rows,
-	}); err != nil {
-		p.log.Error("poller: persist state failed", "err", err)
+	}
+	if err := p.store.ReplaceObservation(ctx, obs); err != nil {
+		// One retry for a transient store hiccup before falling back.
+		if err = p.store.ReplaceObservation(ctx, obs); err != nil {
+			p.log.Error("poller: persist state failed", "err", err)
+			// The durable store still holds the previous alarm state, so the
+			// snapshot must not publish streak/confirmation ahead of it: a
+			// restart seeds from the durable rows and would otherwise lose an
+			// alarm this poll only appeared to confirm. Carry the prior
+			// durable values instead; usage numbers stay fresh. carried()
+			// reads the snapshot, so the next poll re-advances from exactly
+			// the durable baseline (no double-count, no lost streak).
+			for i := range buckets {
+				c := prev[buckets[i].Name]
+				buckets[i].OverStreak = c.streak
+				buckets[i].ConfirmedOver = c.confirmed
+			}
+			nsStreak, nsConfirmed = nsPrevStreak, nsPrevConfirmed
+		}
 	}
 
 	// Derived activity is best-effort, like inventory: a store failure here
@@ -601,7 +631,11 @@ func (p *Poller) recordActivity(ctx context.Context, deltas []store.ActivityDelt
 			buckets[i].Activity.Hot = isHot(s.BusyHours, s.ObservedHours)
 		}
 	}
-	if n, perr := p.store.PruneActivity(ctx, now.Add(-retention)); perr != nil {
+	// Aligned to the same hour boundary as the lookback above. An unrounded
+	// cutoff would delete the boundary hour that the lookback still reads
+	// whenever retention is close to the window (config allows them equal),
+	// silently undercounting BusyHours/ObservedHours.
+	if n, perr := p.store.PruneActivity(ctx, store.HourBucket(now.Add(-retention))); perr != nil {
 		p.log.Warn("poller: activity prune failed", "err", perr)
 	} else if n > 0 {
 		p.log.Info("poller: pruned activity history", "rows", n)

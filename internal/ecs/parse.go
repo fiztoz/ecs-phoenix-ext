@@ -132,6 +132,9 @@ func parseJSON(body []byte) (*BillingPayload, error) {
 	if out.Namespace == "" {
 		out.Namespace = p.Name
 	}
+	if p.TotalSize == "" {
+		return nil, fmt.Errorf("ecs: namespace billing missing total_size")
+	}
 	total, err := num(p.TotalSize)
 	if err != nil {
 		return nil, fmt.Errorf("ecs: namespace total_size: %w", err)
@@ -166,6 +169,9 @@ func parseXML(body []byte) (*BillingPayload, error) {
 	}
 	if out.Namespace == "" {
 		out.Namespace = p.Name
+	}
+	if strings.TrimSpace(p.TotalSize) == "" {
+		return nil, fmt.Errorf("ecs: namespace billing missing total_size")
 	}
 	total, err := parseFloat(p.TotalSize)
 	if err != nil {
@@ -203,6 +209,9 @@ func parseFloat(s string) (float64, error) {
 
 func convertBucket(name, ns, parentNS string, size json.Number, unit string, objects int64,
 	mpuSize json.Number, mpuParts int64, uptodate string) (BucketBilling, error) {
+	if size == "" {
+		return BucketBilling{}, fmt.Errorf("missing total_size")
+	}
 	sv, err := num(size)
 	if err != nil {
 		return BucketBilling{}, err
@@ -216,6 +225,9 @@ func convertBucket(name, ns, parentNS string, size json.Number, unit string, obj
 
 func convertBucketStr(name, ns, parentNS string, size, unit string, objects int64,
 	mpuSize string, mpuParts int64, uptodate string) (BucketBilling, error) {
+	if strings.TrimSpace(size) == "" {
+		return BucketBilling{}, fmt.Errorf("missing total_size")
+	}
 	sv, err := parseFloat(size)
 	if err != nil {
 		return BucketBilling{}, err

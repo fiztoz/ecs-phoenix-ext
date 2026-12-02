@@ -45,7 +45,7 @@ func replaceObservation(ctx context.Context, db *sql.DB, bucketSQL, namespaceSQL
 		if _, err := tx.ExecContext(ctx, bucketSQL,
 			r.Namespace, r.Bucket, r.UsedBytes, r.Objects, r.MPUBytes, r.MPUParts,
 			bindNullUTC(r.UptodateTill),
-			bindUTC(r.PolledAt), r.OverStreak, boolInt(r.ConfirmedOver), nullString(r.LastError),
+			bindUTC(r.PolledAt), bindNullUTC(r.BaselineAt), r.OverStreak, boolInt(r.ConfirmedOver), nullString(r.LastError),
 			blockBytes, blockKnown, notifyBytes, notifyKnown,
 		); err != nil {
 			return fmt.Errorf("store: upsert state %s/%s: %w", r.Namespace, r.Bucket, err)

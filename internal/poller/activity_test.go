@@ -2,10 +2,16 @@ package poller
 
 import (
 	"context"
+	"database/sql"
 	"errors"
+	"os"
+	"strconv"
 	"testing"
 	"time"
 
+	"github.com/go-sql-driver/mysql"
+
+	ecsphoenixext "github.com/fiztoz/ecs-phoenix-ext"
 	"github.com/fiztoz/ecs-phoenix-ext/internal/ecs"
 	"github.com/fiztoz/ecs-phoenix-ext/internal/store"
 )
@@ -463,6 +469,164 @@ func TestActivityBaselineSurvivesRestart(t *testing.T) {
 	}
 }
 
+// namedStore pairs a store with its leg name for multi-engine tests.
+type namedStore struct {
+	name string
+	st   store.Store
+}
+
+// baselineRestartStores returns the stores the restart legs run against:
+// mem and SQLite always, MariaDB when TEST_MARIADB_DSN points at a
+// disposable server.
+func baselineRestartStores(t *testing.T) []namedStore {
+	t.Helper()
+	out := []namedStore{
+		{name: "mem", st: store.NewMem()},
+		{name: "sqlite", st: openPollerSQLite(t)},
+	}
+	dsn := os.Getenv("TEST_MARIADB_DSN")
+	if dsn == "" {
+		t.Log("TEST_MARIADB_DSN unset; MariaDB restart leg skipped")
+		return out
+	}
+	return append(out, namedStore{name: "mariadb", st: openPollerMaria(t, dsn)})
+}
+
+// openPollerMaria gives the test its own database so it never collides with
+// the shared schema other tests use. The database is dropped on cleanup.
+func openPollerMaria(t *testing.T, dsn string) *store.MariaDB {
+	t.Helper()
+	ctx := context.Background()
+	cfg, err := mysql.ParseDSN(dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	boot, err := sql.Open("mysql", cfg.FormatDSN())
+	if err != nil {
+		t.Fatal(err)
+	}
+	dbName := "ecs_poller_" + strconv.FormatInt(time.Now().UTC().UnixNano(), 36)
+	if _, err := boot.ExecContext(ctx, "CREATE DATABASE `"+dbName+"`"); err != nil {
+		_ = boot.Close()
+		t.Fatal(err)
+	}
+	cfg.DBName = dbName
+	s, err := store.OpenMariaDB(cfg.FormatDSN(), ecsphoenixext.Migrations)
+	if err != nil {
+		_, _ = boot.ExecContext(ctx, "DROP DATABASE `"+dbName+"`")
+		_ = boot.Close()
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = s.Close()
+		if _, err := boot.ExecContext(ctx, "DROP DATABASE `"+dbName+"`"); err != nil {
+			t.Errorf("drop test database %s: %v", dbName, err)
+		}
+		_ = boot.Close()
+	})
+	if err := s.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
+
+// TestHeldBaselineSurvivesRestart proves a run of quiet (unrefreshed,
+// unchanged) polls keeps the baseline at the first observation even across a
+// restart: the next movement must be rated over the whole quiet stretch, not
+// the short interval since the last poll.
+func TestHeldBaselineSurvivesRestart(t *testing.T) {
+	for _, ns := range baselineRestartStores(t) {
+		t.Run(ns.name, func(t *testing.T) {
+			ctx := context.Background()
+			c := &clock{t: time.Date(2026, 10, 5, 10, 0, 0, 0, time.UTC)}
+			stale := c.t.Add(-time.Minute)
+			quiet := billingAt(stale, bkt("bkt", 1024, 100, 0, stale))
+			p := newActivityPoller(t, &scriptedSource{payloads: []*ecs.BillingPayload{quiet}}, ns.st, c)
+			p.PollOnce(ctx) // baseline adopted at 10:00
+
+			// Three quiet polls: identical values and uptodate_till, so the
+			// baseline is held at 10:00 while PolledAt advances to 10:45.
+			for i := 0; i < 3; i++ {
+				c.advance(15 * time.Minute)
+				p.PollOnce(ctx)
+			}
+			rows, err := ns.st.States(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(rows) != 1 {
+				t.Fatalf("state rows = %d, want 1", len(rows))
+			}
+			if !rows[0].PolledAt.Equal(c.t) {
+				t.Fatalf("PolledAt = %v, want the last poll %v", rows[0].PolledAt, c.t)
+			}
+			if rows[0].BaselineAt == nil || !rows[0].BaselineAt.Equal(c.t.Add(-45*time.Minute)) {
+				t.Fatalf("held baseline not persisted: BaselineAt = %v, want 10:00", rows[0].BaselineAt)
+			}
+
+			// Restart at 11:00; metering finally advances with 60 new objects.
+			c.advance(15 * time.Minute)
+			moved := c.t.Add(-time.Minute)
+			restarted := &scriptedSource{payloads: []*ecs.BillingPayload{
+				billingAt(moved, bkt("bkt", 1024, 160, 0, moved)),
+			}}
+			p2 := newActivityPoller(t, restarted, ns.st, c)
+			p2.PollOnce(ctx)
+			a := onlyBucket(t, p2).Activity
+			if !a.Known || !a.Changed || !a.MeteringRefreshed {
+				t.Fatalf("restart lost the held baseline: %+v", a)
+			}
+			if a.WindowSeconds != 3600 {
+				t.Errorf("window after restart = %vs, want 3600 (the whole quiet stretch, not the last 15m)", a.WindowSeconds)
+			}
+			if a.ObjectsPerHour != 60 {
+				t.Errorf("objects/h = %v, want 60 (60 objects over the full hour)", a.ObjectsPerHour)
+			}
+		})
+	}
+}
+
+// TestLegacyRowWithoutBaselineAtFallsBackToPolledAt covers rows written
+// before 006: no baseline_at was recorded, so the seeder must fall back to
+// PolledAt instead of refusing to diff.
+func TestLegacyRowWithoutBaselineAtFallsBackToPolledAt(t *testing.T) {
+	for _, ns := range baselineRestartStores(t) {
+		t.Run(ns.name, func(t *testing.T) {
+			ctx := context.Background()
+			c := &clock{t: time.Date(2026, 10, 5, 10, 0, 0, 0, time.UTC)}
+			polled := c.t.Add(-15 * time.Minute)
+			ut := polled.Add(-time.Minute)
+			if err := ns.st.ReplaceObservation(ctx, store.Observation{
+				Namespace:      "prod-ns",
+				NamespaceState: store.NamespaceState{Namespace: "prod-ns", UsedBytes: 1024, Objects: 100, PolledAt: polled},
+				Buckets: []store.StateRow{{
+					Namespace: "prod-ns", Bucket: "bkt", UsedBytes: 1024, Objects: 100,
+					UptodateTill: &ut, PolledAt: polled, // BaselineAt nil: legacy row
+				}},
+			}); err != nil {
+				t.Fatal(err)
+			}
+
+			moved := c.t.Add(-time.Minute)
+			src := &scriptedSource{payloads: []*ecs.BillingPayload{
+				billingAt(moved, bkt("bkt", 2048, 130, 0, moved)),
+			}}
+			p := newActivityPoller(t, src, ns.st, c)
+			p.PollOnce(ctx)
+			a := onlyBucket(t, p).Activity
+			if !a.Known || !a.Changed {
+				t.Fatalf("legacy row lost the baseline: %+v", a)
+			}
+			if a.WindowSeconds != 900 {
+				t.Errorf("window = %vs, want 900 (fallback to PolledAt)", a.WindowSeconds)
+			}
+			if a.ObjectsDelta != 30 {
+				t.Errorf("objects delta = %+d, want +30", a.ObjectsDelta)
+			}
+		})
+	}
+}
+
 func TestActivityWindowConfigBoundsTheLookback(t *testing.T) {
 	c := &clock{t: time.Date(2026, 10, 5, 10, 0, 0, 0, time.UTC)}
 	mem := store.NewMem()
@@ -497,6 +661,74 @@ func TestActivityWindowConfigBoundsTheLookback(t *testing.T) {
 	// stored even though the window only counts two of them.
 	if rows := activityRows(t, mem); len(rows) != 5 {
 		t.Fatalf("history rows = %d, want the 5 hours polled (10:00-14:00): %+v", len(rows), rows)
+	}
+}
+
+// hasActivityHour reports whether an hourly row exists for exactly this hour.
+func hasActivityHour(rows []store.ActivityHour, hour time.Time) bool {
+	for _, r := range rows {
+		if r.HourBucket.Equal(hour) {
+			return true
+		}
+	}
+	return false
+}
+
+// TestPruneKeepsTheBoundaryHourTheLookbackStillReads pins the prune cutoff to
+// the same hour boundary as the lookback. The rolling window starts at
+// HourBucket(now-window), so with ECS_ACTIVITY_RETENTION == ECS_ACTIVITY_WINDOW
+// (config permits equality) an unrounded cutoff of now-retention deletes the
+// boundary hour that the next lookback still reads, undercounting
+// BusyHours/ObservedHours. The clock starts off the hour on purpose: an
+// hour-aligned poll cannot tell the two cutoffs apart.
+func TestPruneKeepsTheBoundaryHourTheLookbackStillReads(t *testing.T) {
+	c := &clock{t: time.Date(2026, 10, 5, 9, 15, 0, 0, time.UTC)}
+	mem := store.NewMem()
+
+	// 09:15 (baseline), 09:30 (delta in the 09:00 hour), then 10:15 and 10:45
+	// (deltas in the 10:00 hour). Counters grow every poll and metering
+	// refreshes, so each poll after the first records a measured hour.
+	var payloads []*ecs.BillingPayload
+	for i, at := range []time.Time{
+		c.t,
+		c.t.Add(15 * time.Minute),
+		c.t.Add(time.Hour),
+		c.t.Add(90 * time.Minute),
+	} {
+		uptodate := at.Add(-time.Minute)
+		payloads = append(payloads, billingAt(uptodate,
+			bkt("bkt", 1024*int64(i+1), 100+int64(i)*10, 0, uptodate)))
+	}
+	p := newActivityPoller(t, &scriptedSource{payloads: payloads}, mem, c)
+	// Retention equal to the window is the case an unrounded cutoff breaks.
+	p.SetActivityWindow(time.Hour, time.Hour)
+
+	hour0900 := time.Date(2026, 10, 5, 9, 0, 0, 0, time.UTC)
+
+	p.PollOnce(context.Background()) // 09:15: first observation, baseline only
+	c.advance(15 * time.Minute)
+	p.PollOnce(context.Background()) // 09:30: writes the 09:00 hour row
+
+	c.advance(45 * time.Minute) // 10:15
+	p.PollOnce(context.Background())
+	// This poll prunes with now-retention = 09:15. Rounded to the hour (09:00)
+	// the 09:00 row survives; unrounded it is deleted.
+	if rows := activityRows(t, mem); !hasActivityHour(rows, hour0900) {
+		t.Fatalf("prune dropped the 09:00 hour the lookback still reads: %+v", rows)
+	}
+
+	c.advance(30 * time.Minute) // 10:45: lookback starts at HourBucket(09:45) = 09:00
+	p.PollOnce(context.Background())
+	a := onlyBucket(t, p).Activity
+	if a.ObservedHours != 2 {
+		t.Fatalf("observed hours = %d, want 2 (09:00 and 10:00) at window == retention: %+v",
+			a.ObservedHours, a)
+	}
+	if a.BusyHours != 2 {
+		t.Fatalf("busy hours = %d, want 2: %+v", a.BusyHours, a)
+	}
+	if rows := activityRows(t, mem); !hasActivityHour(rows, hour0900) {
+		t.Fatalf("the 09:00 hour must survive every prune at window == retention: %+v", rows)
 	}
 }
 

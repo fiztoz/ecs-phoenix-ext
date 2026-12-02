@@ -38,9 +38,15 @@ func (c *Client) NamespaceBilling(ctx context.Context, namespace string) (*Billi
 				merged.NextMarker = p.NextMarker
 			}
 		}
-		if p.NextMarker == "" || seenMarkers[p.NextMarker] {
+		if p.NextMarker == "" {
 			merged.NextMarker = ""
 			return merged, nil
+		}
+		// A repeated non-empty marker means the server is paging
+		// anomalously; publishing what we have would look like a
+		// complete list to callers that prune omitted buckets.
+		if seenMarkers[p.NextMarker] {
+			return nil, fmt.Errorf("ecs: billing pagination repeated marker %q; refusing partial result", p.NextMarker)
 		}
 		seenMarkers[p.NextMarker] = true
 		marker = p.NextMarker

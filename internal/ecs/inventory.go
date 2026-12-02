@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 )
 
@@ -83,16 +84,23 @@ type NamespaceMeta struct {
 const maxInventoryPages = 100
 
 // gibBytes normalizes an ECS GiB threshold to bytes. Non-positive values
-// (including the "-1" unset sentinel) report ok=false.
-func gibBytes(v float64) (int64, bool) {
+// (including the "-1" unset sentinel) report ok=false with a nil error:
+// documented unset → quota off. A present positive value that cannot be
+// represented as int64 bytes (overflow, NaN/Inf, rounds to zero) returns a
+// non-nil error so callers fail the parse instead of silently treating a
+// malformed threshold as quota-off.
+func gibBytes(v float64) (int64, bool, error) {
 	if v <= 0 {
-		return 0, false
+		return 0, false, nil
 	}
 	bv, err := ToBytes(v, "GiB")
-	if err != nil || bv <= 0 {
-		return 0, false
+	if err != nil {
+		return 0, false, fmt.Errorf("ecs: quota threshold %v GiB: %w", v, err)
 	}
-	return bv, true
+	if bv <= 0 {
+		return 0, false, fmt.Errorf("ecs: quota threshold %v GiB is not representable in whole bytes", v)
+	}
+	return bv, true, nil
 }
 
 // BucketMetas lists buckets in a namespace:
@@ -116,8 +124,14 @@ func (c *Client) BucketMetas(ctx context.Context, namespace string) (map[string]
 		for _, m := range metas {
 			out[m.Name] = m
 		}
-		if next == "" || seenMarkers[next] {
+		if next == "" {
 			return out, nil
+		}
+		// A repeated non-empty marker means the server is paging
+		// anomalously; returning a partial bucket list would let
+		// callers prune buckets that still exist.
+		if seenMarkers[next] {
+			return nil, fmt.Errorf("ecs: bucket list pagination repeated marker %q; refusing partial result", next)
 		}
 		seenMarkers[next] = true
 		marker = next
@@ -277,13 +291,25 @@ func bucketMetaFromMap(raw json.RawMessage) (BucketMeta, error) {
 	b.Owner = strField(m, "owner")
 	b.VPool = strField(m, "vpool", "vPool", "replication_group")
 	b.APIType = strField(m, "api_type", "apiType")
-	if v, ok := numField(m, "block_size", "blockSize"); ok {
-		if bv, ok := gibBytes(v); ok {
+	if v, present, err := numField(m, "block_size", "blockSize"); err != nil {
+		return BucketMeta{}, fmt.Errorf("ecs: bucket %q block_size: %w", b.Name, err)
+	} else if present {
+		bv, ok, err := gibBytes(v)
+		if err != nil {
+			return BucketMeta{}, fmt.Errorf("ecs: bucket %q block_size: %w", b.Name, err)
+		}
+		if ok {
 			b.BlockSize, b.HasBlock = bv, true
 		}
 	}
-	if v, ok := numField(m, "notification_size", "notificationSize"); ok {
-		if bv, ok := gibBytes(v); ok {
+	if v, present, err := numField(m, "notification_size", "notificationSize"); err != nil {
+		return BucketMeta{}, fmt.Errorf("ecs: bucket %q notification_size: %w", b.Name, err)
+	} else if present {
+		bv, ok, err := gibBytes(v)
+		if err != nil {
+			return BucketMeta{}, fmt.Errorf("ecs: bucket %q notification_size: %w", b.Name, err)
+		}
+		if ok {
 			b.NotificationSize, b.HasNotify = bv, true
 		}
 	}
@@ -319,17 +345,27 @@ func strField(m map[string]json.RawMessage, keys ...string) string {
 	return ""
 }
 
-func numField(m map[string]json.RawMessage, keys ...string) (float64, bool) {
+// numField extracts a numeric threshold. The bool reports whether a key is
+// present with a non-empty value; a present value that cannot be parsed as a
+// number returns a non-nil error so callers fail enrichment instead of
+// silently treating a malformed threshold as unset (quota off). Absent keys,
+// JSON null and empty strings are unset: (0, false, nil).
+func numField(m map[string]json.RawMessage, keys ...string) (float64, bool, error) {
 	for _, k := range keys {
 		v, ok := m[k]
 		if !ok {
 			continue
 		}
+		if bytes.Equal(bytes.TrimSpace(v), []byte("null")) {
+			continue
+		}
 		var n json.Number
 		if json.Unmarshal(v, &n) == nil {
-			if f, err := n.Float64(); err == nil {
-				return f, true
+			f, err := n.Float64()
+			if err != nil {
+				return 0, false, fmt.Errorf("value %q is not a number", n.String())
 			}
+			return f, true, nil
 		}
 		var s string
 		if json.Unmarshal(v, &s) == nil {
@@ -337,13 +373,15 @@ func numField(m map[string]json.RawMessage, keys ...string) (float64, bool) {
 			if s == "" {
 				continue
 			}
-			var f float64
-			if _, err := fmt.Sscanf(s, "%g", &f); err == nil {
-				return f, true
+			f, err := strconv.ParseFloat(s, 64)
+			if err != nil {
+				return 0, false, err
 			}
+			return f, true, nil
 		}
+		return 0, false, fmt.Errorf("value %s is not a number", v)
 	}
-	return 0, false
+	return 0, false, nil
 }
 
 // ParseNamespaceMeta parses one namespace object. Only the necessary fields
@@ -363,16 +401,30 @@ func ParseNamespaceMeta(body []byte, contentType string) (*NamespaceMeta, error)
 		Name: strField(m, "name", "namespace"),
 		ID:   strField(m, "id"),
 	}
-	if v, ok := numField(m, "default_bucket_block_size", "defaultBucketBlockSize"); ok && v > 0 {
+	if v, present, err := numField(m, "default_bucket_block_size", "defaultBucketBlockSize"); err != nil {
+		return nil, fmt.Errorf("ecs: namespace %q default_bucket_block_size: %w", out.Name, err)
+	} else if present && v > 0 {
 		out.DefaultBucketBlock, out.HasDefaultBucketBlock = int64(v), true
 	}
-	if v, ok := numField(m, "block_size", "blockSize"); ok {
-		if bv, ok := gibBytes(v); ok {
+	if v, present, err := numField(m, "block_size", "blockSize"); err != nil {
+		return nil, fmt.Errorf("ecs: namespace %q block_size: %w", out.Name, err)
+	} else if present {
+		bv, ok, err := gibBytes(v)
+		if err != nil {
+			return nil, fmt.Errorf("ecs: namespace %q block_size: %w", out.Name, err)
+		}
+		if ok {
 			out.BlockSize, out.HasBlock = bv, true
 		}
 	}
-	if v, ok := numField(m, "notification_size", "notificationSize"); ok {
-		if bv, ok := gibBytes(v); ok {
+	if v, present, err := numField(m, "notification_size", "notificationSize"); err != nil {
+		return nil, fmt.Errorf("ecs: namespace %q notification_size: %w", out.Name, err)
+	} else if present {
+		bv, ok, err := gibBytes(v)
+		if err != nil {
+			return nil, fmt.Errorf("ecs: namespace %q notification_size: %w", out.Name, err)
+		}
+		if ok {
 			out.NotificationSize, out.HasNotify = bv, true
 		}
 	}
@@ -426,13 +478,29 @@ func parseBucketListXML(body []byte) ([]BucketMeta, string, error) {
 		}
 		m := BucketMeta{Name: strings.TrimSpace(r.Name), Namespace: strings.TrimSpace(r.Namespace),
 			Owner: strings.TrimSpace(r.Owner), VPool: strings.TrimSpace(r.VPool), APIType: strings.TrimSpace(r.APIType)}
-		if v, err := parseFloat(strings.TrimSpace(r.BlockSize)); err == nil {
-			if bv, ok := gibBytes(v); ok {
+		if s := strings.TrimSpace(r.BlockSize); s != "" {
+			v, err := strconv.ParseFloat(s, 64)
+			if err != nil {
+				return nil, "", fmt.Errorf("ecs: bucket %q block_size: %w", m.Name, err)
+			}
+			bv, ok, err := gibBytes(v)
+			if err != nil {
+				return nil, "", fmt.Errorf("ecs: bucket %q block_size: %w", m.Name, err)
+			}
+			if ok {
 				m.BlockSize, m.HasBlock = bv, true
 			}
 		}
-		if v, err := parseFloat(strings.TrimSpace(r.NotificationSize)); err == nil {
-			if bv, ok := gibBytes(v); ok {
+		if s := strings.TrimSpace(r.NotificationSize); s != "" {
+			v, err := strconv.ParseFloat(s, 64)
+			if err != nil {
+				return nil, "", fmt.Errorf("ecs: bucket %q notification_size: %w", m.Name, err)
+			}
+			bv, ok, err := gibBytes(v)
+			if err != nil {
+				return nil, "", fmt.Errorf("ecs: bucket %q notification_size: %w", m.Name, err)
+			}
+			if ok {
 				m.NotificationSize, m.HasNotify = bv, true
 			}
 		}
@@ -448,7 +516,11 @@ func parseNamespaceMetaXML(body []byte) (*NamespaceMeta, error) {
 	}
 	out := &NamespaceMeta{Name: strings.TrimSpace(n.Name), ID: strings.TrimSpace(n.ID)}
 	if s := strings.TrimSpace(n.DefaultBlock); s != "" {
-		if v, err := parseFloat(s); err == nil && v > 0 {
+		v, err := strconv.ParseFloat(s, 64)
+		if err != nil {
+			return nil, fmt.Errorf("ecs: namespace %q default_bucket_block_size: %w", out.Name, err)
+		}
+		if v > 0 {
 			out.DefaultBucketBlock, out.HasDefaultBucketBlock = int64(v), true
 		}
 	}
@@ -456,22 +528,34 @@ func parseNamespaceMetaXML(body []byte) (*NamespaceMeta, error) {
 		if s == "" {
 			continue
 		}
-		if v, err := parseFloat(s); err == nil {
-			if bv, ok := gibBytes(v); ok {
-				out.BlockSize, out.HasBlock = bv, true
-				break
-			}
+		v, err := strconv.ParseFloat(s, 64)
+		if err != nil {
+			return nil, fmt.Errorf("ecs: namespace %q blockSize: %w", out.Name, err)
+		}
+		bv, ok, err := gibBytes(v)
+		if err != nil {
+			return nil, fmt.Errorf("ecs: namespace %q blockSize: %w", out.Name, err)
+		}
+		if ok {
+			out.BlockSize, out.HasBlock = bv, true
+			break
 		}
 	}
 	for _, s := range []string{strings.TrimSpace(n.NotificationSize), strings.TrimSpace(n.NotifySizeSnake)} {
 		if s == "" {
 			continue
 		}
-		if v, err := parseFloat(s); err == nil {
-			if bv, ok := gibBytes(v); ok {
-				out.NotificationSize, out.HasNotify = bv, true
-				break
-			}
+		v, err := strconv.ParseFloat(s, 64)
+		if err != nil {
+			return nil, fmt.Errorf("ecs: namespace %q notificationSize: %w", out.Name, err)
+		}
+		bv, ok, err := gibBytes(v)
+		if err != nil {
+			return nil, fmt.Errorf("ecs: namespace %q notificationSize: %w", out.Name, err)
+		}
+		if ok {
+			out.NotificationSize, out.HasNotify = bv, true
+			break
 		}
 	}
 	if out.Name == "" {

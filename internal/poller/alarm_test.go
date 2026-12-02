@@ -227,3 +227,138 @@ func TestInventoryEndpointsAreIndependent(t *testing.T) {
 		t.Fatalf("both-success did not take the new bucket observation: %+v", snap.Buckets[0])
 	}
 }
+
+// failPersistStore wraps a Store and fails the next failAttempts
+// ReplaceObservation calls (each attempt counts, including the poller's
+// retry). All other methods pass through to the durable inner store.
+type failPersistStore struct {
+	store.Store
+	failAttempts int
+}
+
+func (f *failPersistStore) ReplaceObservation(ctx context.Context, obs store.Observation) error {
+	if f.failAttempts > 0 {
+		f.failAttempts--
+		return errors.New("store: injected persist failure")
+	}
+	return f.Store.ReplaceObservation(ctx, obs)
+}
+
+func overQuotaSource(now time.Time) *fullSource {
+	return &fullSource{
+		fakeSource: fakeSource{results: []pollResult{{payload: payload(600, 0, now)}}},
+		metas: map[string]ecs.BucketMeta{
+			"bkt-one": {Name: "bkt-one", BlockSize: 100, HasBlock: true},
+		},
+		nsmeta: &ecs.NamespaceMeta{Name: "prod-ns", BlockSize: 500, HasBlock: true},
+	}
+}
+
+func TestFailedPersistKeepsDurableAlarmAcrossRestart(t *testing.T) {
+	now := time.Date(2026, 10, 5, 9, 0, 0, 0, time.UTC)
+	mem := store.NewMem()
+	st := &failPersistStore{Store: mem}
+	p := newTestPoller(t, overQuotaSource(now), st, now)
+	p.PollOnce(context.Background())
+	p.PollOnce(context.Background())
+	if !p.Snapshot().NamespaceConfirmedOver || !p.Snapshot().Buckets[0].ConfirmedOver {
+		t.Fatal("setup: bucket and namespace alarms must be confirmed and durable")
+	}
+
+	// The next poll still sees over-quota usage, but both persist attempts
+	// fail. The snapshot must keep the DURABLE streak/confirmation, not the
+	// newly computed ones, while usage stays fresh.
+	st.failAttempts = 2
+	p.PollOnce(context.Background())
+	snap := p.Snapshot()
+	if !snap.PollOK || snap.Buckets[0].UsedBytes != 600 {
+		t.Fatalf("persist failure must not fail the poll or stale the usage: %+v", snap)
+	}
+	if snap.Buckets[0].OverStreak != 2 || !snap.Buckets[0].ConfirmedOver {
+		t.Fatalf("snapshot advanced bucket alarm beyond durable state: %+v", snap.Buckets[0])
+	}
+	if snap.NamespaceOverStreak != 2 || !snap.NamespaceConfirmedOver {
+		t.Fatalf("snapshot advanced namespace alarm beyond durable state: streak=%d confirmed=%v",
+			snap.NamespaceOverStreak, snap.NamespaceConfirmedOver)
+	}
+
+	// Restart from the durable rows: the previously confirmed alarm survives.
+	restarted := New(context.Background(), &fakeSource{results: []pollResult{{payload: payload(1, 0, now)}}}, mem, "prod-ns", 15*time.Minute, quietLog())
+	rs := restarted.Snapshot()
+	if !rs.Buckets[0].ConfirmedOver || !rs.NamespaceConfirmedOver {
+		t.Fatalf("restart lost the durable confirmed alarm: %+v", rs)
+	}
+
+	// The next successful poll re-advances from the durable baseline (2→3),
+	// proving no streak was lost or double-counted by the failed persist.
+	p.PollOnce(context.Background())
+	snap = p.Snapshot()
+	if snap.Buckets[0].OverStreak != 3 || !snap.Buckets[0].ConfirmedOver || snap.NamespaceOverStreak != 3 || !snap.NamespaceConfirmedOver {
+		t.Fatalf("next poll did not re-advance from the durable baseline: %+v", snap)
+	}
+}
+
+func TestConfirmationOnFailedPersistIsNotPublished(t *testing.T) {
+	now := time.Date(2026, 10, 5, 9, 0, 0, 0, time.UTC)
+	mem := store.NewMem()
+	st := &failPersistStore{Store: mem}
+	src := overQuotaSource(now)
+	src.results = []pollResult{{payload: payload(200, 0, now)}}
+	src.nsmeta = &ecs.NamespaceMeta{Name: "prod-ns", BlockSize: 150, HasBlock: true}
+	p := newTestPoller(t, src, st, now)
+	p.PollOnce(context.Background()) // streak 1, durable, not confirmed
+	if p.Snapshot().Buckets[0].ConfirmedOver || p.Snapshot().NamespaceConfirmedOver {
+		t.Fatal("setup: one sample must not confirm")
+	}
+
+	// Confirmation would happen exactly on this poll, but persistence fails.
+	// It never became durable, so the snapshot must not claim it.
+	st.failAttempts = 2
+	p.PollOnce(context.Background())
+	snap := p.Snapshot()
+	if snap.Buckets[0].ConfirmedOver || snap.Buckets[0].OverStreak != 1 {
+		t.Fatalf("un-durable bucket confirmation was published: %+v", snap.Buckets[0])
+	}
+	if snap.NamespaceConfirmedOver || snap.NamespaceOverStreak != 1 {
+		t.Fatalf("un-durable namespace confirmation was published: streak=%d confirmed=%v",
+			snap.NamespaceOverStreak, snap.NamespaceConfirmedOver)
+	}
+
+	// A restart must agree with what the snapshot claimed. Without the fix
+	// the snapshot says confirmed while the durable rows (streak 1) say not,
+	// and the alarm disappears on restart.
+	restarted := New(context.Background(), &fakeSource{results: []pollResult{{payload: payload(1, 0, now)}}}, mem, "prod-ns", 15*time.Minute, quietLog())
+	rs := restarted.Snapshot()
+	if rs.Buckets[0].ConfirmedOver != snap.Buckets[0].ConfirmedOver || rs.NamespaceConfirmedOver != snap.NamespaceConfirmedOver {
+		t.Fatalf("restart disagrees with published alarm state: published bucket=%v ns=%v, restarted bucket=%v ns=%v",
+			snap.Buckets[0].ConfirmedOver, snap.NamespaceConfirmedOver, rs.Buckets[0].ConfirmedOver, rs.NamespaceConfirmedOver)
+	}
+	if rs.Buckets[0].ConfirmedOver || rs.NamespaceConfirmedOver {
+		t.Fatalf("restart resurrected a confirmation that never became durable: %+v", rs)
+	}
+
+	// The next successful poll re-confirms from the durable streak (1→2).
+	p.PollOnce(context.Background())
+	snap = p.Snapshot()
+	if !snap.Buckets[0].ConfirmedOver || snap.Buckets[0].OverStreak != 2 || !snap.NamespaceConfirmedOver || snap.NamespaceOverStreak != 2 {
+		t.Fatalf("next successful poll did not re-confirm from the durable baseline: %+v", snap)
+	}
+}
+
+func TestPersistRetryRecoversTransientFailure(t *testing.T) {
+	now := time.Date(2026, 10, 5, 9, 0, 0, 0, time.UTC)
+	mem := store.NewMem()
+	st := &failPersistStore{Store: mem}
+	p := newTestPoller(t, overQuotaSource(now), st, now)
+	p.PollOnce(context.Background()) // streak 1
+	st.failAttempts = 1              // first attempt fails, retry succeeds
+	p.PollOnce(context.Background())
+	snap := p.Snapshot()
+	if !snap.Buckets[0].ConfirmedOver || snap.Buckets[0].OverStreak != 2 || !snap.NamespaceConfirmedOver || snap.NamespaceOverStreak != 2 {
+		t.Fatalf("retry did not persist the confirmation: %+v", snap)
+	}
+	rows, err := mem.States(context.Background())
+	if err != nil || len(rows) != 1 || !rows[0].ConfirmedOver {
+		t.Fatalf("retry did not make the alarm durable: rows=%+v err=%v", rows, err)
+	}
+}

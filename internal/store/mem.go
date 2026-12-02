@@ -49,6 +49,12 @@ func (m *Mem) ReplaceObservation(_ context.Context, obs Observation) error {
 		}
 	}
 	for _, r := range obs.Buckets {
+		if r.BaselineAt != nil {
+			// Copy so later mutation of the caller's value cannot change the
+			// stored baseline instant.
+			at := *r.BaselineAt
+			r.BaselineAt = &at
+		}
 		m.states[key(r.Namespace, r.Bucket)] = r
 	}
 	m.ns[obs.Namespace] = ns

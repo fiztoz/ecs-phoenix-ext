@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"sync"
 	"testing"
 	"time"
 
@@ -379,5 +380,44 @@ func TestInventoryNamespaceThresholds(t *testing.T) {
 	}
 	if snap.NamespaceNotificationSize == nil || *snap.NamespaceNotificationSize != 8589934592 {
 		t.Fatalf("namespace notify missing: %+v", snap)
+	}
+}
+
+// calledSource signals the first billing poll so a test can tell that Run has
+// entered its interval loop instead of guessing with a sleep.
+type calledSource struct {
+	fakeSource
+	firstCall chan struct{}
+	once      sync.Once
+}
+
+func (c *calledSource) NamespaceBilling(ctx context.Context, ns string) (*ecs.BillingPayload, error) {
+	c.once.Do(func() { close(c.firstCall) })
+	return c.fakeSource.NamespaceBilling(ctx, ns)
+}
+
+func TestRunReturnsOnCancel(t *testing.T) {
+	// A long interval proves the exit comes from ctx, not from a tick. The poll
+	// itself fails fast, so no real ECS or store work is involved.
+	src := &calledSource{firstCall: make(chan struct{})}
+	src.results = []pollResult{{err: errors.New("ecs unreachable")}}
+	p := New(context.Background(), src, store.NewMem(), "prod-ns", time.Hour, quietLog())
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan struct{})
+	go func() { p.Run(ctx); close(done) }()
+
+	select {
+	case <-src.firstCall:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Run never issued its first poll")
+	}
+	cancel()
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Run did not return within 2s of ctx cancellation")
 	}
 }
