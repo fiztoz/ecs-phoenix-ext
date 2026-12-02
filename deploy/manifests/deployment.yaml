@@ -61,11 +61,6 @@ spec:
                   optional: true
             - name: LISTEN_ADDR
               value: ":80"
-            # Session cookie Secure attribute: this deployment is behind a
-            # TLS-terminating Ingress, so the browser must only send the
-            # ecs_ui_session cookie over HTTPS.
-            - name: UI_COOKIE_SECURE
-              value: "true"
           volumeMounts:
             - name: ecs-ca
               mountPath: /etc/ecs-ca

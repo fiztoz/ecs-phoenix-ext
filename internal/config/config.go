@@ -36,9 +36,6 @@ type Config struct {
 	BasePath       string `env:"BASE_PATH" envDefault:"/storage"`
 	PublicURL      string `env:"PUBLIC_URL"`
 	UIToken        string `env:"UI_TOKEN"`
-	// UICookieSecure sets the Secure attribute on the ecs_ui_session cookie.
-	// Enable behind a TLS-terminating proxy; leave false for plain-HTTP local dev.
-	UICookieSecure bool `env:"UI_COOKIE_SECURE" envDefault:"false"`
 	// PhoenixIdentitySecret verifies the X-Phoenix-Identity JWT the Phoenix
 	// extension gateway signs per proxied request (HS256, >= 32 bytes). Empty
 	// refuses the header; /api/v1 and /mcp then fall back to UI_TOKEN.
