@@ -279,7 +279,8 @@ func (p *Poller) StaleThreshold() time.Duration {
 }
 
 func (p *Poller) pollOnce(ctx context.Context) {
-	payload, err := p.client.NamespaceBilling(ctx, p.namespace)
+	pollCtx := ecs.WithPollBudget(ctx)
+	payload, err := p.client.NamespaceBilling(pollCtx, p.namespace)
 	now := p.now().UTC()
 	if err != nil {
 		p.mu.Lock()
@@ -300,7 +301,7 @@ func (p *Poller) pollOnce(ctx context.Context) {
 	// independent: a successful response is authoritative, including unset
 	// fields (explicit quota-off). Fallback applies only to the endpoint that
 	// failed, and an unknown threshold is not treated as unlimited.
-	metas, bucketsOK, nsmeta, nsOK, invErr := p.fetchInventory(ctx)
+	metas, bucketsOK, nsmeta, nsOK, invErr := p.fetchInventory(pollCtx)
 	invOK := bucketsOK && nsOK
 
 	buckets := make([]BucketState, 0, len(payload.Buckets))

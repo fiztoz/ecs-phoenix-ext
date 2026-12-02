@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"encoding/xml"
 	"fmt"
-	"io"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -110,9 +109,11 @@ func gibBytes(v float64) (int64, bool, error) {
 // It follows marker pagination like billing and returns metas keyed by
 // bucket name. A missing bucket list is empty, not an error.
 func (c *Client) BucketMetas(ctx context.Context, namespace string) (map[string]BucketMeta, error) {
+	ctx = ensurePollBudget(ctx)
 	out := make(map[string]BucketMeta)
 	seenMarkers := make(map[string]bool)
 	marker := ""
+	bucketRows := 0
 	for page := 0; ; page++ {
 		if page >= maxInventoryPages {
 			return nil, fmt.Errorf("ecs: bucket list pagination exceeded %d pages", maxInventoryPages)
@@ -120,6 +121,16 @@ func (c *Client) BucketMetas(ctx context.Context, namespace string) (map[string]
 		metas, next, err := c.fetchBucketPage(ctx, namespace, marker)
 		if err != nil {
 			return nil, err
+		}
+		if len(metas) > maxECSBucketsPerList-bucketRows {
+			return nil, fmt.Errorf("ecs: bucket list exceeds %d-row limit", maxECSBucketsPerList)
+		}
+		if err := consumePollRows(ctx, len(metas)); err != nil {
+			return nil, fmt.Errorf("ecs: bucket list: %w", err)
+		}
+		bucketRows += len(metas)
+		if err := validatePaginationMarker(next); err != nil {
+			return nil, fmt.Errorf("ecs: bucket list: %w", err)
 		}
 		for _, m := range metas {
 			out[m.Name] = m
@@ -142,6 +153,7 @@ func (c *Client) BucketMetas(ctx context.Context, namespace string) (map[string]
 //
 //	GET /object/namespaces/namespace/{ns}
 func (c *Client) NamespaceMetaInfo(ctx context.Context, namespace string) (*NamespaceMeta, error) {
+	ctx = ensurePollBudget(ctx)
 	for attempt := 0; ; attempt++ {
 		if attempt > 1 {
 			return nil, fmt.Errorf("ecs: namespace info failed after retry")
@@ -163,7 +175,14 @@ func (c *Client) NamespaceMetaInfo(ctx context.Context, namespace string) (*Name
 		case status != http.StatusOK:
 			return nil, fmt.Errorf("ecs: namespace info returned HTTP %d", status)
 		}
-		return ParseNamespaceMeta(body, ct)
+		meta, err := ParseNamespaceMeta(body, ct)
+		if err != nil {
+			return nil, err
+		}
+		if err := consumePollRows(ctx, 1); err != nil {
+			return nil, fmt.Errorf("ecs: namespace info: %w", err)
+		}
+		return meta, nil
 	}
 }
 
@@ -215,7 +234,7 @@ func (c *Client) doAuthedGET(ctx context.Context, u string) ([]byte, string, int
 		return nil, "", 0, "", fmt.Errorf("ecs: inventory request: %w", err)
 	}
 	defer resp.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 32<<20))
+	body, err := readPollResponseBody(ctx, resp.Body)
 	if err != nil {
 		return nil, "", 0, "", fmt.Errorf("ecs: inventory body: %w", err)
 	}
@@ -244,16 +263,18 @@ func parseBucketListJSON(body []byte) ([]BucketMeta, string, error) {
 		return nil, "", fmt.Errorf("ecs: parse bucket list JSON: %w", err)
 	}
 	// Envelope may also be a bare array (defensive).
-	var raws []json.RawMessage
+	var raws limitedRawMessages
 	for _, k := range []string{"object_buckets", "object_bucket", "buckets", "bucket", "data", "items"} {
 		if v, ok := env[k]; ok {
 			if err := json.Unmarshal(v, &raws); err == nil {
 				break
+			} else if trimmed := bytes.TrimSpace(v); len(trimmed) > 0 && trimmed[0] == '[' {
+				return nil, "", fmt.Errorf("ecs: parse bucket list JSON: %w", err)
 			}
 			// Single-object envelope (one bucket, not an array).
 			var one json.RawMessage
 			if err := json.Unmarshal(v, &one); err == nil {
-				raws = []json.RawMessage{one}
+				raws = limitedRawMessages{one}
 				break
 			}
 		}
@@ -276,6 +297,35 @@ func parseBucketListJSON(body []byte) ([]BucketMeta, string, error) {
 		metas = append(metas, m)
 	}
 	return metas, nextMarkerFromMap(env), nil
+}
+
+type limitedRawMessages []json.RawMessage
+
+func (rows *limitedRawMessages) UnmarshalJSON(data []byte) error {
+	if bytes.Equal(bytes.TrimSpace(data), []byte("null")) {
+		*rows = nil
+		return nil
+	}
+	dec := json.NewDecoder(bytes.NewReader(data))
+	tok, err := dec.Token()
+	if err != nil {
+		return err
+	}
+	if delim, ok := tok.(json.Delim); !ok || delim != '[' {
+		return fmt.Errorf("ecs: bucket rows must be an array")
+	}
+	for dec.More() {
+		if len(*rows) >= maxECSBucketsPerList {
+			return fmt.Errorf("ecs: bucket page exceeds %d-row limit", maxECSBucketsPerList)
+		}
+		var row json.RawMessage
+		if err := dec.Decode(&row); err != nil {
+			return err
+		}
+		*rows = append(*rows, row)
+	}
+	_, err = dec.Token()
+	return err
 }
 
 func bucketMetaFromMap(raw json.RawMessage) (BucketMeta, error) {
@@ -450,6 +500,45 @@ type xmlBucketList struct {
 	Buckets    []xmlBucketMeta `xml:"object_bucket"`
 	AltBuckets []xmlBucketMeta `xml:"bucket"`
 	NextMarker string          `xml:"next_marker"`
+}
+
+func (l *xmlBucketList) UnmarshalXML(dec *xml.Decoder, start xml.StartElement) error {
+	for {
+		tok, err := dec.Token()
+		if err != nil {
+			return err
+		}
+		switch node := tok.(type) {
+		case xml.StartElement:
+			switch node.Name.Local {
+			case "object_bucket", "bucket":
+				if len(l.Buckets)+len(l.AltBuckets) >= maxECSBucketsPerList {
+					return fmt.Errorf("ecs: bucket page exceeds %d-row limit", maxECSBucketsPerList)
+				}
+				var row xmlBucketMeta
+				if err := dec.DecodeElement(&row, &node); err != nil {
+					return err
+				}
+				if node.Name.Local == "object_bucket" {
+					l.Buckets = append(l.Buckets, row)
+				} else {
+					l.AltBuckets = append(l.AltBuckets, row)
+				}
+			case "next_marker":
+				if err := dec.DecodeElement(&l.NextMarker, &node); err != nil {
+					return err
+				}
+			default:
+				if err := dec.Skip(); err != nil {
+					return err
+				}
+			}
+		case xml.EndElement:
+			if node.Name == start.Name {
+				return nil
+			}
+		}
+	}
 }
 
 type xmlNamespaceMeta struct {

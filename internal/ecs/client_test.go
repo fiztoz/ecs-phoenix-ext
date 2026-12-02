@@ -1,6 +1,7 @@
 package ecs
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"net/http"
@@ -375,6 +376,47 @@ func TestPaginationPageCap(t *testing.T) {
 	}
 	if got := atomic.LoadInt32(&calls); got != int32(maxBillingPages) {
 		t.Fatalf("billing calls = %d, want cap %d", got, maxBillingPages)
+	}
+}
+
+func TestBillingRejectsBodyOverPageLimit(t *testing.T) {
+	f := &fakeECS{}
+	f.billing = func(w http.ResponseWriter, r *http.Request, _ int) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(bytes.Repeat([]byte{'x'}, int(maxECSPageBodyBytes)+1))
+	}
+	srv := httptest.NewServer(f.handler(t))
+	defer srv.Close()
+
+	c := newTestClient(t, srv.URL)
+	_, err := c.NamespaceBilling(context.Background(), "ns")
+	if err == nil || !strings.Contains(err.Error(), "page limit") {
+		t.Fatalf("oversized body error = %v, want page limit rejection", err)
+	}
+}
+
+func TestBillingRejectsAggregatePollBodyOverflow(t *testing.T) {
+	const pageBytes = maxECSPageBodyBytes / 2
+	var calls int
+	f := &fakeECS{}
+	f.billing = func(w http.ResponseWriter, r *http.Request, call int) {
+		calls++
+		w.Header().Set("Content-Type", "application/json")
+		body := fmt.Sprintf(`{"namespace":"ns","total_size":1,"total_size_unit":"KB","total_objects":0,
+		  "bucket_billing_info":[],"next_marker":"m%d"}`, call)
+		fmt.Fprint(w, body, strings.Repeat(" ", int(pageBytes)-len(body)))
+	}
+	srv := httptest.NewServer(f.handler(t))
+	defer srv.Close()
+
+	c := newTestClient(t, srv.URL)
+	_, err := c.NamespaceBilling(context.Background(), "ns")
+	if err == nil || !strings.Contains(err.Error(), "poll response bytes") {
+		t.Fatalf("aggregate body error = %v, want poll byte rejection", err)
+	}
+	wantCalls := int(maxECSPollBodyBytes/pageBytes) + 1
+	if calls != wantCalls {
+		t.Fatalf("billing calls = %d, want %d at aggregate overflow", calls, wantCalls)
 	}
 }
 

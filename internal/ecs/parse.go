@@ -70,15 +70,45 @@ type jsonBucket struct {
 	TotalMPUParts int64       `json:"total_mpu_parts"`
 }
 
+type limitedJSONBuckets []jsonBucket
+
+func (rows *limitedJSONBuckets) UnmarshalJSON(data []byte) error {
+	if bytes.Equal(bytes.TrimSpace(data), []byte("null")) {
+		*rows = nil
+		return nil
+	}
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.UseNumber()
+	tok, err := dec.Token()
+	if err != nil {
+		return err
+	}
+	if delim, ok := tok.(json.Delim); !ok || delim != '[' {
+		return fmt.Errorf("ecs: billing buckets must be an array")
+	}
+	for dec.More() {
+		if len(*rows) >= maxECSBucketsPerList {
+			return fmt.Errorf("ecs: billing page exceeds %d-row limit", maxECSBucketsPerList)
+		}
+		var row jsonBucket
+		if err := dec.Decode(&row); err != nil {
+			return err
+		}
+		*rows = append(*rows, row)
+	}
+	_, err = dec.Token()
+	return err
+}
+
 type jsonPayload struct {
-	Name          string       `json:"name"`
-	Namespace     string       `json:"namespace"`
-	TotalSize     json.Number  `json:"total_size"`
-	TotalSizeUnit string       `json:"total_size_unit"`
-	TotalObjects  int64        `json:"total_objects"`
-	UptodateTill  string       `json:"uptodate_till"`
-	Buckets       []jsonBucket `json:"bucket_billing_info"`
-	NextMarker    string       `json:"next_marker"`
+	Name          string             `json:"name"`
+	Namespace     string             `json:"namespace"`
+	TotalSize     json.Number        `json:"total_size"`
+	TotalSizeUnit string             `json:"total_size_unit"`
+	TotalObjects  int64              `json:"total_objects"`
+	UptodateTill  string             `json:"uptodate_till"`
+	Buckets       limitedJSONBuckets `json:"bucket_billing_info"`
+	NextMarker    string             `json:"next_marker"`
 }
 
 // --- XML ---
@@ -105,6 +135,53 @@ type xmlPayload struct {
 	UptodateTill  string      `xml:"uptodate_till"`
 	Buckets       []xmlBucket `xml:"bucket_billing_info"`
 	NextMarker    string      `xml:"next_marker"`
+}
+
+func (p *xmlPayload) UnmarshalXML(dec *xml.Decoder, start xml.StartElement) error {
+	p.XMLName = start.Name
+	for {
+		tok, err := dec.Token()
+		if err != nil {
+			return err
+		}
+		switch node := tok.(type) {
+		case xml.StartElement:
+			switch node.Name.Local {
+			case "name":
+				err = dec.DecodeElement(&p.Name, &node)
+			case "namespace":
+				err = dec.DecodeElement(&p.Namespace, &node)
+			case "total_size":
+				err = dec.DecodeElement(&p.TotalSize, &node)
+			case "total_size_unit":
+				err = dec.DecodeElement(&p.TotalSizeUnit, &node)
+			case "total_objects":
+				err = dec.DecodeElement(&p.TotalObjects, &node)
+			case "uptodate_till":
+				err = dec.DecodeElement(&p.UptodateTill, &node)
+			case "bucket_billing_info":
+				if len(p.Buckets) >= maxECSBucketsPerList {
+					return fmt.Errorf("ecs: billing page exceeds %d-row limit", maxECSBucketsPerList)
+				}
+				var row xmlBucket
+				err = dec.DecodeElement(&row, &node)
+				if err == nil {
+					p.Buckets = append(p.Buckets, row)
+				}
+			case "next_marker":
+				err = dec.DecodeElement(&p.NextMarker, &node)
+			default:
+				err = dec.Skip()
+			}
+			if err != nil {
+				return err
+			}
+		case xml.EndElement:
+			if node.Name == start.Name {
+				return nil
+			}
+		}
+	}
 }
 
 // ParseBilling parses one billing page body. It accepts JSON when the

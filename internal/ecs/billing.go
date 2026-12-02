@@ -3,7 +3,6 @@ package ecs
 import (
 	"context"
 	"fmt"
-	"io"
 	"net/http"
 	"net/url"
 	"strings"
@@ -19,9 +18,11 @@ const maxBillingPages = 100
 //
 //	GET /object/billing/namespace/{ns}/info?include_bucket_detail=true&sizeunit={unit}
 func (c *Client) NamespaceBilling(ctx context.Context, namespace string) (*BillingPayload, error) {
+	ctx = ensurePollBudget(ctx)
 	var merged *BillingPayload
 	seenMarkers := make(map[string]bool)
 	marker := ""
+	bucketRows := 0
 	for page := 0; ; page++ {
 		if page >= maxBillingPages {
 			return nil, fmt.Errorf("ecs: billing pagination exceeded %d pages", maxBillingPages)
@@ -29,6 +30,16 @@ func (c *Client) NamespaceBilling(ctx context.Context, namespace string) (*Billi
 		p, err := c.fetchBillingPage(ctx, namespace, marker)
 		if err != nil {
 			return nil, err
+		}
+		if len(p.Buckets) > maxECSBucketsPerList-bucketRows {
+			return nil, fmt.Errorf("ecs: billing buckets exceed %d-row limit", maxECSBucketsPerList)
+		}
+		if err := consumePollRows(ctx, len(p.Buckets)); err != nil {
+			return nil, fmt.Errorf("ecs: billing: %w", err)
+		}
+		bucketRows += len(p.Buckets)
+		if err := validatePaginationMarker(p.NextMarker); err != nil {
+			return nil, fmt.Errorf("ecs: billing: %w", err)
 		}
 		if merged == nil {
 			merged = p
@@ -124,7 +135,7 @@ func (c *Client) doBillingRequest(ctx context.Context, namespace, marker string,
 		return nil, "", 0, "", fmt.Errorf("ecs: billing request: %w", err)
 	}
 	defer resp.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 32<<20))
+	body, err := readPollResponseBody(ctx, resp.Body)
 	if err != nil {
 		return nil, "", 0, "", fmt.Errorf("ecs: billing body: %w", err)
 	}
