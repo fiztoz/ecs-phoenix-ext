@@ -3,6 +3,7 @@ package config
 
 import (
 	"fmt"
+	"net/url"
 	"strings"
 	"time"
 
@@ -53,9 +54,10 @@ func Load() (*Config, error) {
 		return nil, fmt.Errorf("config: %w", err)
 	}
 
-	cfg.ECSMgmtURL = strings.TrimRight(strings.TrimSpace(cfg.ECSMgmtURL), "/")
-	if cfg.ECSMgmtURL == "" {
-		return nil, fmt.Errorf("config: ECS_MGMT_URL must not be empty")
+	var err error
+	cfg.ECSMgmtURL, err = validateECSMgmtURL(cfg.ECSMgmtURL)
+	if err != nil {
+		return nil, err
 	}
 	cfg.SizeUnit = strings.ToUpper(strings.TrimSpace(cfg.SizeUnit))
 	if cfg.SizeUnit == "" {
@@ -108,4 +110,35 @@ func Load() (*Config, error) {
 	}
 
 	return &cfg, nil
+}
+
+func validateECSMgmtURL(raw string) (string, error) {
+	normalized := strings.TrimRight(strings.TrimSpace(raw), "/")
+	if normalized == "" {
+		return "", fmt.Errorf("config: ECS_MGMT_URL must not be empty")
+	}
+	if strings.ContainsAny(normalized, "?#") {
+		return "", fmt.Errorf("config: ECS_MGMT_URL must not contain a query or fragment")
+	}
+
+	u, err := url.Parse(normalized)
+	if err != nil {
+		return "", fmt.Errorf("config: ECS_MGMT_URL must be a valid URL: %w", err)
+	}
+	if !u.IsAbs() || !strings.EqualFold(u.Scheme, "https") {
+		return "", fmt.Errorf("config: ECS_MGMT_URL must be an absolute HTTPS URL")
+	}
+	if u.Hostname() == "" {
+		return "", fmt.Errorf("config: ECS_MGMT_URL must include a host")
+	}
+	if u.User != nil {
+		return "", fmt.Errorf("config: ECS_MGMT_URL must not contain userinfo")
+	}
+
+	// URL schemes are case-insensitive, but net/http expects the canonical
+	// lower-case spelling when selecting its HTTPS transport.
+	if u.Scheme != "https" {
+		normalized = "https" + normalized[len(u.Scheme):]
+	}
+	return normalized, nil
 }
