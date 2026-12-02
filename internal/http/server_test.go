@@ -278,6 +278,9 @@ func TestUITokenCookieExchange(t *testing.T) {
 	if !session.HttpOnly {
 		t.Error("session cookie must be HttpOnly")
 	}
+	if !session.Secure {
+		t.Error("session cookie must be Secure")
+	}
 	if session.SameSite != http.SameSiteLaxMode {
 		t.Errorf("session cookie SameSite = %v, want Lax", session.SameSite)
 	}
@@ -341,46 +344,14 @@ func TestUITokenCookieExchange(t *testing.T) {
 	}
 }
 
-// The Secure attribute on the session cookie follows UICookieSecure.
-func TestUITokenCookieSecureFlag(t *testing.T) {
-	for _, secure := range []bool{true, false} {
-		s := newTestServer(t, goodSnapshot(), store.NewMem(), "test-ui-value")
-		s.deps.UICookieSecure = secure
-		rr := httptest.NewRecorder()
-		s.Handler().ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/?ui_token="+s.deps.UIToken, nil))
-		if rr.Code != http.StatusSeeOther {
-			t.Fatalf("secure=%v: ui_token hand-off = %d, want 303", secure, rr.Code)
-		}
-		var session *http.Cookie
-		for _, c := range rr.Result().Cookies() {
-			if c.Name == "ecs_ui_session" {
-				session = c
-			}
-		}
-		if session == nil {
-			t.Fatalf("secure=%v: hand-off did not set the ecs_ui_session cookie", secure)
-		}
-		if session.Secure != secure {
-			t.Errorf("secure=%v: session cookie Secure = %v, want %v", secure, session.Secure, secure)
-		}
-	}
-}
-
 func TestUITokenRedirectRemovesEquivalentQueryKeys(t *testing.T) {
-	s := newTestServer(t, goodSnapshot(), store.NewMem(), "test-ui-value")
-	h := s.Handler()
-
-	for _, path := range []string{
-		"/wallboard?ui_token=test-ui-value&ui_token=duplicate&view=compact",
-		"/wallboard?%75i_token=test-ui-value&view=compact",
-	} {
+	s := newTestServer(t, goodSnapshot(), store.NewMem(), t.Name())
+	for _, key := range []string{"ui_token", "%75i_token"} {
+		query := key + "=" + url.QueryEscape(s.deps.UIToken) + "&view=compact&ui_token=unused"
 		rr := httptest.NewRecorder()
-		h.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, path, nil))
-		if rr.Code != http.StatusSeeOther {
-			t.Errorf("hand-off %q = %d, want 303", path, rr.Code)
-		}
-		if got := rr.Header().Get("Location"); got != "/wallboard?view=compact" {
-			t.Errorf("hand-off %q Location = %q, want clean wallboard URL", path, got)
+		s.Handler().ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/wallboard?"+query, nil))
+		if rr.Code != http.StatusSeeOther || rr.Header().Get("Location") != "/wallboard?view=compact" {
+			t.Errorf("handoff using %s: got %d; want 303 to the clean wallboard URL", key, rr.Code)
 		}
 	}
 }

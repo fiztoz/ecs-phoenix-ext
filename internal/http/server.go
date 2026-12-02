@@ -34,8 +34,6 @@ type Deps struct {
 	Namespace string
 	BasePath  string // e.g. "/storage"; "/" for local dev
 	UIToken   string // empty = UI open (health is always open)
-	// UICookieSecure sets Secure on the session cookie; enable behind TLS.
-	UICookieSecure bool
 	// Identity verifies X-Phoenix-Identity from the Phoenix extension
 	// gateway; nil means the header is refused (PHOENIX_IDENTITY_SECRET
 	// unset). See callerAuth.
@@ -228,7 +226,7 @@ func (s *Server) uiAuth(next http.HandlerFunc) http.HandlerFunc {
 			Value:    id,
 			Path:     uiCookiePath(s.deps.BasePath),
 			HttpOnly: true,
-			Secure:   s.deps.UICookieSecure,
+			Secure:   true,
 			SameSite: http.SameSiteLaxMode,
 			MaxAge:   12 * 60 * 60,
 		})

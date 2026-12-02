@@ -30,9 +30,17 @@
 #   ECS_SIZEUNIT     optional   query param, default KB
 #   ECS_TLS_CA_FILE  optional   path to a PEM bundle
 #   ECS_TLS_INSECURE optional   "true" skips verification (lab only)
-#   ECS_MAX_PAGES    optional   billing pagination guard, default 100
+#   ECS_MAX_PAGES    optional   billing pagination guard, 1-100, default 100
 
 set -eu
+set -o pipefail
+
+CURL_CONNECT_TIMEOUT=10
+CURL_MAX_TIME=60
+MAX_LOGIN_BODY_BYTES=$((1 * 1024 * 1024))
+MAX_BILLING_BODY_BYTES=$((32 * 1024 * 1024))
+MAX_HEADER_FILE_BLOCKS=128
+MAX_PAGE_LIMIT=100
 
 usage() {
   awk 'NR==1 { next } /^#/ { sub(/^# ?/, ""); print; next } { exit }' "$0"
@@ -68,6 +76,18 @@ case "$ecs_authority" in
   ""|*@*|:*) echo "ecs-metering-snapshot: ECS_MGMT_URL must include a host and no userinfo" >&2; exit 2 ;;
 esac
 
+case "$ECS_MAX_PAGES" in
+  ''|*[!0-9]*|????*)
+    echo "ecs-metering-snapshot: ECS_MAX_PAGES must be an integer from 1 to $MAX_PAGE_LIMIT" >&2
+    exit 2
+    ;;
+esac
+ECS_MAX_PAGES=$((10#$ECS_MAX_PAGES))
+if [ "$ECS_MAX_PAGES" -lt 1 ] || [ "$ECS_MAX_PAGES" -gt "$MAX_PAGE_LIMIT" ]; then
+  echo "ecs-metering-snapshot: ECS_MAX_PAGES must be from 1 to $MAX_PAGE_LIMIT" >&2
+  exit 2
+fi
+
 if [ -z "${ECS_PASSWORD:-}" ]; then
   if [ -t 0 ]; then
     printf 'ECS_PASSWORD for %s: ' "$ECS_USERNAME" >&2
@@ -86,10 +106,17 @@ case "$ECS_USERNAME$ECS_PASSWORD" in
   *'"'*) echo 'ecs-metering-snapshot: a credential containing " cannot be passed via curl -K' >&2; exit 2 ;;
 esac
 CFG="$(mktemp "${TMPDIR:-/tmp}/ecs-snapshot.XXXXXX")" || exit 1
-chmod 600 "$CFG"
-trap 'rm -f "$CFG"' EXIT
-trap 'rm -f "$CFG"; trap - INT; kill -INT $$' INT
-trap 'rm -f "$CFG"; trap - TERM; kill -TERM $$' TERM
+BODY_FILE="$(mktemp "${TMPDIR:-/tmp}/ecs-snapshot-body.XXXXXX")" || {
+  rm -f "$CFG"; exit 1; }
+HEADERS_FILE="$(mktemp "${TMPDIR:-/tmp}/ecs-snapshot-headers.XXXXXX")" || {
+  rm -f "$CFG" "$BODY_FILE"; exit 1; }
+if ! chmod 600 "$CFG" "$BODY_FILE" "$HEADERS_FILE"; then
+  rm -f "$CFG" "$BODY_FILE" "$HEADERS_FILE"
+  exit 1
+fi
+trap 'rm -f "$CFG" "$BODY_FILE" "$HEADERS_FILE"' EXIT
+trap 'rm -f "$CFG" "$BODY_FILE" "$HEADERS_FILE"; trap - INT; kill -INT $$' INT
+trap 'rm -f "$CFG" "$BODY_FILE" "$HEADERS_FILE"; trap - TERM; kill -TERM $$' TERM
 
 # write_cfg <credential-line...> rebuilds the curl config: TLS options plus one
 # credential line (basic auth for /login, the token header afterwards).
@@ -107,26 +134,65 @@ write_cfg() {
   printf '%s\n' "$1" >> "$CFG"
 }
 
-# fetch <url> -> body on stdout; non-200 exits with the status and a snippet.
+# request <url> <body-limit> [curl-args...] streams a bounded response into
+# mode-0600 files. The subshell file limit independently bounds response
+# headers before curl or the parser can retain them.
+request() {
+  local request_url="$1"
+  local response_limit="$2"
+  local request_ok=true
+  local response_bytes
+  shift 2
+
+  : > "$BODY_FILE"
+  : > "$HEADERS_FILE"
+  if (
+    ulimit -f "$MAX_HEADER_FILE_BLOCKS" || exit 1
+    curl -sS --globoff --connect-timeout "$CURL_CONNECT_TIMEOUT" \
+      --max-time "$CURL_MAX_TIME" -K "$CFG" -D "$HEADERS_FILE" \
+      "$@" "$request_url"
+  ) | head -c "$((response_limit + 1))" > "$BODY_FILE"; then
+    :
+  else
+    request_ok=false
+  fi
+
+  response_bytes="$(wc -c < "$BODY_FILE" | tr -d '[:space:]')"
+  if [ "$response_bytes" -gt "$response_limit" ]; then
+    echo "ecs-metering-snapshot: response exceeded $response_limit bytes: $request_url" >&2
+    return 1
+  fi
+  if [ "$request_ok" != "true" ]; then
+    return 1
+  fi
+
+  status="$(awk '/^HTTP\/[0-9.]+ [0-9][0-9][0-9]([ \t]|$)/ { status=$2 } END { print status }' "$HEADERS_FILE")"
+  case "$status" in
+    [0-9][0-9][0-9]) ;;
+    *) echo "ecs-metering-snapshot: response had no valid HTTP status: $request_url" >&2; return 1 ;;
+  esac
+}
+
+# fetch <url> -> body in BODY_FILE; non-200 exits with a bounded snippet.
 fetch() {
-  resp="$(curl -sS -K "$CFG" -H 'Accept: application/json' -w '\n%{http_code}' "$1")" || {
+  local first_byte
+  request "$1" "$MAX_BILLING_BODY_BYTES" -H 'Accept: application/json' || {
     echo "ecs-metering-snapshot: request failed: $1" >&2; exit 1; }
-  status="${resp##*$'\n'}"
-  body="${resp%$'\n'*}"
   if [ "$status" != "200" ]; then
     echo "ecs-metering-snapshot: HTTP $status from $1" >&2
-    printf '%s\n' "$body" | head -c 300 >&2; printf '\n' >&2
+    head -c 300 "$BODY_FILE" >&2; printf '\n' >&2
     exit 1
   fi
   # Some ECS builds answer an Accept: application/json request with HTML or
   # HTTP 406 unless the *path* carries a .json suffix (the Go client does the
   # same fallback once). The suffix goes before the query string.
-  case "$body" in
-    \{*) printf '%s' "$body" ;;
+  first_byte="$(head -c 1 "$BODY_FILE")"
+  case "$first_byte" in
+    \{) return 0 ;;
     *)
       if json_suffix_tried "$1"; then
         echo "ecs-metering-snapshot: response is not JSON (HTTP $status)" >&2
-        printf '%s\n' "$body" | head -c 200 >&2; printf '\n' >&2
+        head -c 200 "$BODY_FILE" >&2; printf '\n' >&2
         exit 1
       fi
       fetch "$(add_json_suffix "$1")"
@@ -156,18 +222,21 @@ add_json_suffix() {
 
 # --- login: the token comes back in a response header, not the body ---
 write_cfg "$(printf 'user = "%s:%s"' "$ECS_USERNAME" "$ECS_PASSWORD")"
-headers="$(curl -sS -K "$CFG" -D - -o /dev/null "$ECS_MGMT_URL/login")" || {
+request "$ECS_MGMT_URL/login" "$MAX_LOGIN_BODY_BYTES" || {
   echo "ecs-metering-snapshot: login request failed (is ECS_MGMT_URL reachable?)" >&2; exit 1; }
-if printf '%s' "$headers" | grep -qiE '^HTTP/[0-9.]+ (401|403)'; then
+if [ "$status" = "401" ] || [ "$status" = "403" ]; then
   echo "ecs-metering-snapshot: login rejected (401/403) — check ECS_USERNAME/ECS_PASSWORD" >&2
   exit 1
 fi
-TOKEN="$(printf '%s' "$headers" | tr -d '\r' \
+TOKEN="$(tr -d '\r' < "$HEADERS_FILE" \
   | awk 'tolower($1)=="x-sds-auth-token:" { sub(/^[^:]*:[ \t]*/, ""); print; exit }')"
 [ -n "$TOKEN" ] || {
   echo "ecs-metering-snapshot: login response had no X-SDS-AUTH-TOKEN header" >&2
-  printf '%s\n' "$headers" | head -1 >&2   # status line only, never other headers
+  awk 'NR == 1 { sub(/\r$/, ""); print; exit }' "$HEADERS_FILE" >&2
   exit 1; }
+case "$TOKEN" in
+  *'"'*) echo 'ecs-metering-snapshot: login returned an invalid token' >&2; exit 1 ;;
+esac
 write_cfg "$(printf 'header = "X-SDS-AUTH-TOKEN: %s"' "$TOKEN")"
 
 echo "# ecs-metering-snapshot $(date -u '+%Y-%m-%dT%H:%M:%SZ') ns=$ECS_NAMESPACE url=$ECS_MGMT_URL" >&2
@@ -182,19 +251,19 @@ while :; do
   fi
   url="$ECS_MGMT_URL/object/billing/namespace/$ECS_NAMESPACE/info?include_bucket_detail=true&sizeunit=$ECS_SIZEUNIT"
   [ -z "$marker" ] || url="$url&marker=$marker"
-  body="$(fetch "$url")"
-  printf '%s' "$body" | jq -e . >/dev/null 2>&1 || {
+  fetch "$url"
+  jq -e . < "$BODY_FILE" >/dev/null 2>&1 || {
     echo "ecs-metering-snapshot: page $page is not valid JSON" >&2; exit 1; }
   if [ "$page" -eq 1 ]; then
-    printf '%s' "$body" | jq -r '"namespace_uptodate_till: \(.uptodate_till // "-")"'
+    jq -r '"namespace_uptodate_till: \(.uptodate_till // "-")"' < "$BODY_FILE"
   fi
-  printf '%s' "$body" | jq -r '
+  jq -r '
     (.bucket_billing_info // [])
     | sort_by(.name)[]
     | [.name, (.total_objects|tostring), (.total_size|tostring),
        (.total_mpu_size|tostring), (.total_mpu_parts|tostring),
        (.uptodate_till // "-")]
-    | @tsv'
-  marker="$(printf '%s' "$body" | jq -r '.next_marker // ""')"
+    | @tsv' < "$BODY_FILE"
+  marker="$(jq -r '.next_marker // ""' < "$BODY_FILE")"
   [ -z "$marker" ] && break
 done

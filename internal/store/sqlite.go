@@ -125,6 +125,10 @@ func (s *SQLite) ActivityHours(ctx context.Context, namespace string, since time
 	return queryActivityHours(ctx, s.db, namespace, since)
 }
 
+func (s *SQLite) BucketActivityHours(ctx context.Context, namespace, bucket string, since time.Time, limit int) ([]ActivityHour, error) {
+	return queryBucketActivityHours(ctx, s.db, namespace, bucket, since, limit)
+}
+
 func (s *SQLite) PruneActivity(ctx context.Context, cutoff time.Time) (int64, error) {
 	return pruneActivity(ctx, s.db, cutoff)
 }

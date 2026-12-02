@@ -177,8 +177,7 @@ no live-ECS smoke suite in this repo.
 | `DATABASE_ENGINE` | no | inferred | `mariadb` or `sqlite` |
 | `BASE_PATH` | no | `/storage` | Path prefix behind Ingress `/storage` |
 | `PUBLIC_URL` | no | — | Optional absolute URL for logs |
-| `UI_TOKEN` | no | empty | If set, dashboard/API require `Authorization: Bearer …` or a `ui_token` query parameter. A valid credential is exchanged for an HttpOnly `SameSite=Lax` session cookie (`ecs_ui_session`, scoped to `BASE_PATH`) carrying an opaque random session id — never the credential itself — backed by an in-memory store (single-replica deployment; sessions are lost on restart, so relaunch via Phoenix to re-issue one, or use the Bearer header). This is what makes the Phoenix iframe flow work end-to-end. Empty means the UI is open to anyone who can reach it. Health stays open either way |
-| `UI_COOKIE_SECURE` | no | `false` | Set `Secure` on the `ecs_ui_session` cookie; enable behind TLS Ingress, leave false for plain-HTTP local dev |
+| `UI_TOKEN` | no | empty | If set, dashboard/API require `Authorization: Bearer …` or a `ui_token` query parameter. A valid credential is exchanged for a Secure, HttpOnly `SameSite=Lax` session cookie (`ecs_ui_session`, scoped to `BASE_PATH`) carrying an opaque random session id — never the credential itself — backed by an in-memory store (single-replica deployment; sessions are lost on restart, so relaunch via Phoenix to re-issue one, or use the Bearer header). This is what makes the Phoenix iframe flow work end-to-end. Empty means the UI is open to anyone who can reach it. Health stays open either way |
 | `PHOENIX_IDENTITY_SECRET` | no | empty | HS256 secret (≥ 32 bytes) shared with the Phoenix extension gateway, used to verify `X-Phoenix-Identity` on `/api/v1` and `/mcp`. Empty refuses that header. See [Programmatic API and MCP](#programmatic-api-and-mcp) |
 | `PHOENIX_EXTENSION_ID` | no | `ecs-phoenix-ext` | The `aud` the gateway must sign for: this extension's id in Phoenix's catalog |
 | `LOG_LEVEL` | no | `info` | slog level |
@@ -202,14 +201,18 @@ that list before deploying a migration that creates another table.
 
 Separate Deployment (not a sidecar), Service, and an Ingress path
 `/storage` **before** the catch-all `/`. See `deploy/manifests/`.
-The standalone NetworkPolicy allows ECS `:4443`, DNS, and MariaDB
-`:3306` to pods labeled `app.kubernetes.io/component: mariadb` in the same
-namespace. For an external database, replace that pod selector with an
-ipBlock of the database host only (see the comments in
+The standalone NetworkPolicy allows ECS `:4443`, MariaDB `:3306` to pods
+labeled `app.kubernetes.io/component: mariadb` in the same namespace, and
+TCP/UDP DNS only to `kube-system` pods labeled `k8s-app: kube-dns`. Adjust
+both DNS selector values if the cluster's DNS add-on uses different labels.
+For NodeLocal DNSCache, replace the DNS selector peer with an `ipBlock` for
+the exact `localDnsIp` `/32` configured by the `node-local-dns` ConfigMap.
+For an external database, replace the MariaDB pod selector with an ipBlock
+of the database host only (see the comments in
 `deploy/manifests/networkpolicy.yaml`) and set the port if it is not 3306.
-Do not open `0.0.0.0/0`. Phoenix's own NetworkPolicy is not widened; the
-chart-generated extension policy already permits database egress and is a
-separate object.
+Do not use an empty DNS destination or open `0.0.0.0/0`. Phoenix's own
+NetworkPolicy is not widened; the chart-generated extension policy already
+permits database egress and is a separate object.
 
 Phoenix-side wiring (in the Phoenix chart overlay):
 
@@ -243,9 +246,10 @@ Phoenix embeds the dashboard in an iframe via its gated
 `GET /api/extensions/{id}/frame` endpoint. When the Phoenix chart sets
 `extensions[].uiToken` (rendered into Phoenix's `PHOENIX_EXTENSIONS`
 Secret), the redirect arrives once as `{base}/?ui_token=…`; this server
-swaps it for the `ecs_ui_session` cookie and returns a 303 to the
-same path without `ui_token`. Later navigation uses the cookie. The
-cookie carries an opaque random session id, not the credential; sessions
+swaps it for the HTTPS-only `ecs_ui_session` cookie and returns a 303 to
+the same path without `ui_token`. Later navigation uses the cookie, which
+carries an opaque random session id, not the credential. Deploy behind TLS
+for browser sessions. Sessions
 live in an in-memory store suited to the single-replica deployment. A
 restart drops them: a pre-restart cookie stops validating and the user
 re-launches via Phoenix (the hand-off re-issues a session) or sends the

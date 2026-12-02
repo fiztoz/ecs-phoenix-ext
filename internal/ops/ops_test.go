@@ -105,6 +105,26 @@ func TestNamespaceRollups(t *testing.T) {
 	}
 }
 
+type historyStore struct {
+	store.Store
+	namespaceCalls int
+	bucketCalls    int
+	bucket         string
+	limit          int
+}
+
+func (s *historyStore) ActivityHours(context.Context, string, time.Time) ([]store.ActivityHour, error) {
+	s.namespaceCalls++
+	return nil, errors.New("namespace-wide activity query used for bucket history")
+}
+
+func (s *historyStore) BucketActivityHours(ctx context.Context, namespace, bucket string, since time.Time, limit int) ([]store.ActivityHour, error) {
+	s.bucketCalls++
+	s.bucket = bucket
+	s.limit = limit
+	return s.Store.BucketActivityHours(ctx, namespace, bucket, since, limit)
+}
+
 func TestActivityHistory(t *testing.T) {
 	st := store.NewMem()
 	ctx := context.Background()
@@ -119,7 +139,8 @@ func TestActivityHistory(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s := testService(t, st)
+	tracked := &historyStore{Store: st}
+	s := testService(t, tracked)
 
 	h, err := s.ActivityHistory(ctx, "beta", 24)
 	if err != nil {
@@ -127,6 +148,10 @@ func TestActivityHistory(t *testing.T) {
 	}
 	if len(h.Hours) != 1 || h.Hours[0].ObjectsDown != 50 || h.Note == "" {
 		t.Fatalf("beta history = %+v", h)
+	}
+	if tracked.namespaceCalls != 0 || tracked.bucketCalls != 1 || tracked.bucket != "beta" || tracked.limit != 24 {
+		t.Fatalf("history query = namespace:%d bucket:%d %q limit:%d; want one beta-only query capped at 24",
+			tracked.namespaceCalls, tracked.bucketCalls, tracked.bucket, tracked.limit)
 	}
 	if h.Since != hour.Add(-23*time.Hour) {
 		t.Errorf("since = %s", h.Since)
@@ -139,5 +164,9 @@ func TestActivityHistory(t *testing.T) {
 	}
 	if _, err := s.ActivityHistory(ctx, "nope", 24); !errors.Is(err, ErrNotFound) {
 		t.Errorf("nope: err = %v, want ErrNotFound", err)
+	}
+	if tracked.namespaceCalls != 0 || tracked.bucketCalls != 4 || tracked.bucket != "nope" {
+		t.Fatalf("all history lookups must stay bucket-scoped; got namespace:%d bucket:%d last:%q",
+			tracked.namespaceCalls, tracked.bucketCalls, tracked.bucket)
 	}
 }
