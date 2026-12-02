@@ -95,6 +95,23 @@ func TestUIAcceptsPhoenixIdentity(t *testing.T) {
 	}
 }
 
+func TestUIHandoffCleansURLWithPhoenixIdentity(t *testing.T) {
+	s := newIdentityServer(t, "", true, false)
+	req := httptest.NewRequest(http.MethodGet, "/storage/wallboard?view=compact", nil)
+	query := req.URL.Query()
+	query.Set("ui_token", t.Name())
+	req.URL.RawQuery = query.Encode()
+	req.Header.Set(identity.Header, phoenixToken(identity.ScopeRead))
+	rr := httptest.NewRecorder()
+	s.Handler().ServeHTTP(rr, req)
+	if rr.Code != http.StatusSeeOther || rr.Header().Get("Location") != "/storage/wallboard?view=compact" {
+		t.Errorf("authenticated handoff: got %d; want 303 to the clean wallboard URL", rr.Code)
+	}
+	if len(rr.Result().Cookies()) != 0 {
+		t.Error("identity-authenticated navigation should not issue a UI session")
+	}
+}
+
 func TestV1WhoAmIEchoesPhoenixIdentity(t *testing.T) {
 	s := newIdentityServer(t, "", true, false)
 	req := httptest.NewRequest(http.MethodGet, "/storage/api/v1/whoami", nil)

@@ -135,7 +135,7 @@ func TestHealthReady(t *testing.T) {
 	ok := goodSnapshot()
 	fail := goodSnapshot()
 	fail.PollOK = false
-	fail.LastError = "ecs: login returned HTTP 503"
+	fail.LastError = "ecs: POST https://ecs.internal.example/object/billing?namespace=prod-ns returned HTTP 503"
 
 	s := newTestServer(t, ok, store.NewMem(), "")
 	rr := httptest.NewRecorder()
@@ -143,12 +143,18 @@ func TestHealthReady(t *testing.T) {
 	if rr.Code != http.StatusOK {
 		t.Fatalf("ready with good poll = %d, want 200", rr.Code)
 	}
+	if body := rr.Body.String(); body != "ok" {
+		t.Fatalf("ready with good poll body = %q, want %q", body, "ok")
+	}
 
 	s = newTestServer(t, fail, store.NewMem(), "")
 	rr = httptest.NewRecorder()
 	s.Handler().ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/health/ready", nil))
 	if rr.Code != http.StatusServiceUnavailable {
 		t.Fatalf("ready after poll failure = %d, want 503", rr.Code)
+	}
+	if body := rr.Body.String(); body != "last poll failed" {
+		t.Fatalf("ready after poll failure body = %q, want fixed public response", body)
 	}
 }
 
@@ -192,12 +198,18 @@ func TestHealthQuota(t *testing.T) {
 	over := goodSnapshot()
 	over.Buckets[0].ConfirmedOver = true
 	over.Buckets[0].OverStreak = 2
+	namespaceOver := goodSnapshot()
+	namespaceOver.NamespaceConfirmedOver = true
+	namespaceOver.NamespaceOverStreak = 3
 
 	s := newTestServer(t, goodSnapshot(), store.NewMem(), "")
 	rr := httptest.NewRecorder()
 	s.Handler().ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/health/quota", nil))
 	if rr.Code != http.StatusOK {
 		t.Fatalf("quota all under = %d, want 200", rr.Code)
+	}
+	if body := rr.Body.String(); body != "ok" {
+		t.Fatalf("quota all under body = %q, want %q", body, "ok")
 	}
 
 	s = newTestServer(t, over, store.NewMem(), "")
@@ -206,17 +218,37 @@ func TestHealthQuota(t *testing.T) {
 	if rr.Code != http.StatusServiceUnavailable {
 		t.Fatalf("confirmed over = %d, want 503", rr.Code)
 	}
-
-	// Per bucket.
-	rr = httptest.NewRecorder()
-	s.Handler().ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/health/quota/sample-bkt", nil))
-	if rr.Code != http.StatusServiceUnavailable {
-		t.Fatalf("confirmed over bucket = %d, want 503", rr.Code)
+	if body := rr.Body.String(); body != "over quota" {
+		t.Fatalf("confirmed over body = %q, want fixed public response", body)
 	}
+
+	s = newTestServer(t, namespaceOver, store.NewMem(), "")
 	rr = httptest.NewRecorder()
-	s.Handler().ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/health/quota/ghost-bkt", nil))
-	if rr.Code != http.StatusNotFound {
-		t.Fatalf("unknown bucket = %d, want 404", rr.Code)
+	s.Handler().ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/health/quota", nil))
+	if rr.Code != http.StatusServiceUnavailable || rr.Body.String() != "over quota" {
+		t.Fatalf("namespace over = (%d, %q), want (503, %q)", rr.Code, rr.Body.String(), "over quota")
+	}
+
+	// The legacy per-bucket path deliberately has aggregate semantics: known
+	// and unknown names receive identical status and body in either state.
+	for _, tc := range []struct {
+		name string
+		path string
+		snap poller.Snapshot
+		code int
+		body string
+	}{
+		{"known name while over", "/health/quota/sample-bkt", over, http.StatusServiceUnavailable, "over quota"},
+		{"unknown name while over", "/health/quota/ghost-bkt", over, http.StatusServiceUnavailable, "over quota"},
+		{"known name while under", "/health/quota/sample-bkt", goodSnapshot(), http.StatusOK, "ok"},
+		{"unknown name while under", "/health/quota/ghost-bkt", goodSnapshot(), http.StatusOK, "ok"},
+	} {
+		s = newTestServer(t, tc.snap, store.NewMem(), "")
+		rr = httptest.NewRecorder()
+		s.Handler().ServeHTTP(rr, httptest.NewRequest(http.MethodGet, tc.path, nil))
+		if rr.Code != tc.code || rr.Body.String() != tc.body {
+			t.Errorf("%s = (%d, %q), want (%d, %q)", tc.name, rr.Code, rr.Body.String(), tc.code, tc.body)
+		}
 	}
 }
 
@@ -293,11 +325,15 @@ func TestUITokenCookieExchange(t *testing.T) {
 	s := newTestServer(t, goodSnapshot(), store.NewMem(), "test-ui-value")
 	h := s.Handler()
 
-	// Hand-off: ui_token query parameter authenticates and sets the cookie.
+	// Hand-off: ui_token authenticates, sets the cookie, and redirects to the
+	// same path without retaining the token or dropping unrelated parameters.
 	rr := httptest.NewRecorder()
-	h.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/?ui_token=test-ui-value", nil))
-	if rr.Code != http.StatusOK {
-		t.Fatalf("ui_token hand-off = %d, want 200", rr.Code)
+	h.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/?ui_token=test-ui-value&view=compact", nil))
+	if rr.Code != http.StatusSeeOther {
+		t.Fatalf("ui_token hand-off = %d, want 303", rr.Code)
+	}
+	if got := rr.Header().Get("Location"); got != "/?view=compact" {
+		t.Fatalf("ui_token hand-off Location = %q, want %q", got, "/?view=compact")
 	}
 	var session *http.Cookie
 	for _, c := range rr.Result().Cookies() {
@@ -311,13 +347,25 @@ func TestUITokenCookieExchange(t *testing.T) {
 	if !session.HttpOnly {
 		t.Error("session cookie must be HttpOnly")
 	}
+	if !session.Secure {
+		t.Error("session cookie must be Secure")
+	}
 	if session.SameSite != http.SameSiteLaxMode {
 		t.Errorf("session cookie SameSite = %v, want Lax", session.SameSite)
 	}
 
+	// Following the redirect with only the new cookie renders the dashboard.
+	req := httptest.NewRequest(http.MethodGet, rr.Header().Get("Location"), nil)
+	req.AddCookie(session)
+	rr = httptest.NewRecorder()
+	h.ServeHTTP(rr, req)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("clean hand-off target = %d, want 200", rr.Code)
+	}
+
 	// Follow-up navigation with ONLY the cookie — no token in the URL.
 	for _, path := range []string{"/", "/wallboard", "/api/buckets"} {
-		req := httptest.NewRequest(http.MethodGet, path, nil)
+		req = httptest.NewRequest(http.MethodGet, path, nil)
 		req.AddCookie(session)
 		rr = httptest.NewRecorder()
 		h.ServeHTTP(rr, req)
@@ -326,8 +374,19 @@ func TestUITokenCookieExchange(t *testing.T) {
 		}
 	}
 
+	// A repeated launch is also cleaned when the browser already has a valid
+	// session cookie; the cookie fast path must not retain the query token.
+	req = httptest.NewRequest(http.MethodGet, "/?ui_token=test-ui-value&view=compact", nil)
+	req.AddCookie(session)
+	rr = httptest.NewRecorder()
+	h.ServeHTTP(rr, req)
+	if rr.Code != http.StatusSeeOther || rr.Header().Get("Location") != "/?view=compact" {
+		t.Errorf("cookie-authenticated hand-off = %d Location %q, want 303 and clean URL",
+			rr.Code, rr.Header().Get("Location"))
+	}
+
 	// A wrong cookie value is rejected.
-	req := httptest.NewRequest(http.MethodGet, "/api/buckets", nil)
+	req = httptest.NewRequest(http.MethodGet, "/api/buckets", nil)
 	req.AddCookie(&http.Cookie{Name: "ecs_ui_session", Value: "wrong"})
 	rr = httptest.NewRecorder()
 	h.ServeHTTP(rr, req)
@@ -354,27 +413,14 @@ func TestUITokenCookieExchange(t *testing.T) {
 	}
 }
 
-// The Secure attribute on the session cookie follows UICookieSecure.
-func TestUITokenCookieSecureFlag(t *testing.T) {
-	for _, secure := range []bool{true, false} {
-		s := newTestServer(t, goodSnapshot(), store.NewMem(), "test-ui-value")
-		s.deps.UICookieSecure = secure
+func TestUITokenRedirectRemovesEquivalentQueryKeys(t *testing.T) {
+	s := newTestServer(t, goodSnapshot(), store.NewMem(), t.Name())
+	for _, key := range []string{"ui_token", "%75i_token"} {
+		query := key + "=" + url.QueryEscape(s.deps.UIToken) + "&view=compact&ui_token=unused"
 		rr := httptest.NewRecorder()
-		s.Handler().ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/?ui_token="+s.deps.UIToken, nil))
-		if rr.Code != http.StatusOK {
-			t.Fatalf("secure=%v: ui_token hand-off = %d, want 200", secure, rr.Code)
-		}
-		var session *http.Cookie
-		for _, c := range rr.Result().Cookies() {
-			if c.Name == "ecs_ui_session" {
-				session = c
-			}
-		}
-		if session == nil {
-			t.Fatalf("secure=%v: hand-off did not set the ecs_ui_session cookie", secure)
-		}
-		if session.Secure != secure {
-			t.Errorf("secure=%v: session cookie Secure = %v, want %v", secure, session.Secure, secure)
+		s.Handler().ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/wallboard?"+query, nil))
+		if rr.Code != http.StatusSeeOther || rr.Header().Get("Location") != "/wallboard?view=compact" {
+			t.Errorf("handoff using %s: got %d; want 303 to the clean wallboard URL", key, rr.Code)
 		}
 	}
 }
@@ -403,8 +449,8 @@ func sessionCookieFromHandOff(t *testing.T, s *Server) *http.Cookie {
 	q.Set("ui_token", s.deps.UIToken)
 	rr := httptest.NewRecorder()
 	s.Handler().ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/?"+q.Encode(), nil))
-	if rr.Code != http.StatusOK {
-		t.Fatalf("hand-off = %d, want 200", rr.Code)
+	if rr.Code != http.StatusSeeOther {
+		t.Fatalf("hand-off = %d, want 303", rr.Code)
 	}
 	for _, c := range rr.Result().Cookies() {
 		if c.Name == "ecs_ui_session" {

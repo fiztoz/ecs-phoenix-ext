@@ -37,8 +37,6 @@ type Deps struct {
 	// AllowAnonymousRead explicitly opens telemetry routes for local
 	// development when no authenticator is configured.
 	AllowAnonymousRead bool
-	// UICookieSecure sets Secure on the session cookie; enable behind TLS.
-	UICookieSecure bool
 	// Identity verifies X-Phoenix-Identity from the Phoenix extension
 	// gateway; nil means the header is refused (PHOENIX_IDENTITY_SECRET
 	// unset). See callerAuth.
@@ -137,7 +135,9 @@ func (s *Server) register(mux *http.ServeMux, prefix string) {
 	mux.HandleFunc("GET "+p+"/health/live", s.securityHeaders(s.handleLive))
 	mux.HandleFunc("GET "+p+"/health/ready", s.securityHeaders(s.handleReady))
 	mux.HandleFunc("GET "+p+"/health/quota", s.securityHeaders(s.handleQuotaAll))
-	mux.HandleFunc("GET "+p+"/health/quota/{bucket}", s.securityHeaders(s.handleQuotaBucket))
+	// Keep the legacy per-bucket path usable by monitors, but report only the
+	// aggregate result so an open probe cannot reveal bucket membership.
+	mux.HandleFunc("GET "+p+"/health/quota/{bucket}", s.securityHeaders(s.handleQuotaAll))
 
 	// UI routes accept either configured authenticator and otherwise fail
 	// closed unless development-only anonymous reads were explicitly enabled.
@@ -180,25 +180,32 @@ func (s *Server) securityHeaders(next http.HandlerFunc) http.HandlerFunc {
 // Health endpoints are deliberately NOT behind this guard: Phoenix HTTP
 // monitors hit them without a Bearer token.
 //
-// Credential hand-off: a valid Authorization: Bearer or ui_token parameter
+// Credential hand-off: a valid Authorization: Bearer or ui_token query parameter
 // (the form Phoenix's gated /frame redirect uses) is exchanged for a session
 // cookie carrying an opaque random id (never the credential itself), because
 // the extension's own links and subsequent navigations cannot carry the
 // token forward. The iframe embedding Phoenix is same-host, so the
 // cookie is first-party; SameSite=Lax keeps cross-site top-level POSTs from
 // replaying it.
+// Query hand-offs redirect to the same path without ui_token.
 func (s *Server) uiAuth(next http.HandlerFunc) http.HandlerFunc {
+	serveClean := func(w http.ResponseWriter, r *http.Request) {
+		if !redirectWithoutUIToken(w, r) {
+			next(w, r)
+		}
+	}
+	withIdentity := s.callerAuth(identity.ScopeRead, serveClean)
 	return func(w http.ResponseWriter, r *http.Request) {
 		// A supplied Phoenix identity is authoritative and never falls back to
 		// UI_TOKEN if it is invalid or lacks read scope.
 		if r.Header.Get(identity.Header) != "" {
-			s.callerAuth(identity.ScopeRead, next)(w, r)
+			withIdentity(w, r)
 			return
 		}
 		want := s.deps.UIToken
 		if want == "" {
 			if s.deps.AllowAnonymousRead && s.deps.Identity == nil {
-				next(w, r)
+				serveClean(w, r)
 				return
 			}
 			s.uiAuthError(w, r, http.StatusUnauthorized, "unauthorized")
@@ -207,7 +214,7 @@ func (s *Server) uiAuth(next http.HandlerFunc) http.HandlerFunc {
 		// Session cookie from an earlier hand-off: an opaque id backed by
 		// the in-memory store, not the credential.
 		if c, err := r.Cookie(uiCookieName); err == nil && s.sessions.valid(c.Value) {
-			next(w, r)
+			serveClean(w, r)
 			return
 		}
 		got := bearerToken(r)
@@ -233,12 +240,29 @@ func (s *Server) uiAuth(next http.HandlerFunc) http.HandlerFunc {
 			Value:    id,
 			Path:     uiCookiePath(s.deps.BasePath),
 			HttpOnly: true,
-			Secure:   s.deps.UICookieSecure,
+			Secure:   true,
 			SameSite: http.SameSiteLaxMode,
 			MaxAge:   12 * 60 * 60,
 		})
-		next(w, r)
+		serveClean(w, r)
 	}
+}
+
+// redirectWithoutUIToken replaces an authenticated query hand-off with a
+// same-path URL that preserves unrelated query parameters. URL.Query decodes
+// parameter names before Del, so encoded and repeated ui_token keys are all
+// removed from the redirect target.
+func redirectWithoutUIToken(w http.ResponseWriter, r *http.Request) bool {
+	query := r.URL.Query()
+	if _, ok := query["ui_token"]; !ok {
+		return false
+	}
+	query.Del("ui_token")
+	cleanURL := *r.URL
+	cleanURL.RawQuery = query.Encode()
+	cleanURL.ForceQuery = false
+	http.Redirect(w, r, cleanURL.RequestURI(), http.StatusSeeOther)
+	return true
 }
 
 func (s *Server) uiAuthError(w http.ResponseWriter, r *http.Request, status int, message string) {
@@ -298,36 +322,17 @@ func (s *Server) handleQuotaAll(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	if snap.NamespaceConfirmedOver {
 		w.WriteHeader(http.StatusServiceUnavailable)
-		_, _ = fmt.Fprintf(w, "namespace over quota (%d consecutive samples)", snap.NamespaceOverStreak)
+		_, _ = w.Write([]byte("over quota"))
 		return
 	}
 	for _, b := range snap.Buckets {
 		if b.ConfirmedOver {
 			w.WriteHeader(http.StatusServiceUnavailable)
-			_, _ = fmt.Fprintf(w, "bucket %s over quota (%d consecutive samples)", b.Name, b.OverStreak)
+			_, _ = w.Write([]byte("over quota"))
 			return
 		}
 	}
 	_, _ = w.Write([]byte("ok"))
-}
-
-func (s *Server) handleQuotaBucket(w http.ResponseWriter, r *http.Request) {
-	name := r.PathValue("bucket")
-	snap := s.deps.Snapshots.Snapshot()
-	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-	for _, b := range snap.Buckets {
-		if b.Name == name {
-			if b.ConfirmedOver {
-				w.WriteHeader(http.StatusServiceUnavailable)
-				_, _ = fmt.Fprintf(w, "bucket %s over quota", name)
-				return
-			}
-			_, _ = w.Write([]byte("ok"))
-			return
-		}
-	}
-	// Unknown bucket: 404 without leaking other namespaces.
-	http.Error(w, "unknown bucket", http.StatusNotFound)
 }
 
 // --- icon ---

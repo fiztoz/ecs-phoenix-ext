@@ -47,6 +47,38 @@ func TestStandaloneNetworkPolicyAllowsMariaDBOnlyNarrowly(t *testing.T) {
 	}
 }
 
+func TestStandaloneNetworkPolicyRestrictsDNSPeers(t *testing.T) {
+	body := repoFile(t, "deploy/manifests/networkpolicy.yaml")
+	for _, line := range strings.Split(body, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		if strings.Contains(trimmed, "to: []") {
+			t.Fatal("DNS egress must not use an empty destination list")
+		}
+	}
+
+	const dnsRule = `    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53`
+	if !strings.Contains(body, dnsRule) {
+		t.Fatal("DNS egress must allow TCP and UDP port 53 only to kube-dns pods")
+	}
+	if strings.Count(body, "port: 53") != 2 {
+		t.Fatal("DNS ports must appear only in the restricted kube-dns rule")
+	}
+}
+
 func TestReadinessProbeIsServingNotDependencyHealth(t *testing.T) {
 	body := repoFile(t, "deploy/manifests/deployment.yaml")
 	if !strings.Contains(body, "path: /storage/health/live") {

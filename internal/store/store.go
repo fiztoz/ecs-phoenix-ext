@@ -136,6 +136,9 @@ type Store interface {
 	// ActivityHours returns hourly rollups for one namespace with an hour
 	// bucket at or after since, oldest first.
 	ActivityHours(ctx context.Context, namespace string, since time.Time) ([]ActivityHour, error)
+	// BucketActivityHours returns at most limit hourly rollups for one bucket
+	// with an hour bucket at or after since, oldest first.
+	BucketActivityHours(ctx context.Context, namespace, bucket string, since time.Time, limit int) ([]ActivityHour, error)
 	// PruneActivity deletes hourly rollups whose hour bucket is strictly
 	// before cutoff and reports how many rows went away.
 	PruneActivity(ctx context.Context, cutoff time.Time) (int64, error)

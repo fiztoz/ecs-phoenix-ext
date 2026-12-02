@@ -72,12 +72,43 @@ FROM ext_ecs_usage_activity_hourly
 WHERE namespace = ? AND hour_bucket >= ?
 ORDER BY bucket, hour_bucket`
 
+const selectBucketActivityHours = `
+SELECT namespace, bucket, hour_bucket, samples, active_samples,
+       objects_up, objects_down, bytes_up, bytes_down, mpu_parts_max
+FROM ext_ecs_usage_activity_hourly
+WHERE namespace = ? AND bucket = ? AND hour_bucket >= ?
+ORDER BY hour_bucket
+LIMIT ?`
+
 func queryActivityHours(ctx context.Context, db *sql.DB, namespace string, since time.Time) ([]ActivityHour, error) {
 	rows, err := db.QueryContext(ctx, selectActivityHours, namespace, bindUTC(since))
 	if err != nil {
 		return nil, fmt.Errorf("store: query activity hours: %w", err)
 	}
 	defer rows.Close()
+	return scanActivityHours(rows)
+}
+
+func queryBucketActivityHours(ctx context.Context, db *sql.DB, namespace, bucket string, since time.Time, limit int) ([]ActivityHour, error) {
+	if err := validateBucketActivityLimit(limit); err != nil {
+		return nil, err
+	}
+	rows, err := db.QueryContext(ctx, selectBucketActivityHours, namespace, bucket, bindUTC(since), limit)
+	if err != nil {
+		return nil, fmt.Errorf("store: query bucket activity hours: %w", err)
+	}
+	defer rows.Close()
+	return scanActivityHours(rows)
+}
+
+func validateBucketActivityLimit(limit int) error {
+	if limit <= 0 {
+		return fmt.Errorf("store: bucket activity hour limit must be positive, got %d", limit)
+	}
+	return nil
+}
+
+func scanActivityHours(rows *sql.Rows) ([]ActivityHour, error) {
 	var out []ActivityHour
 	for rows.Next() {
 		var r ActivityHour
