@@ -367,15 +367,12 @@ func (s *Service) ActivityHistory(ctx context.Context, bucket string, hours int)
 	}
 	ns := s.namespace(s.Snapshots.Snapshot())
 	since := s.now().UTC().Truncate(time.Hour).Add(-time.Duration(hours-1) * time.Hour)
-	rows, err := s.Store.ActivityHours(ctx, ns, since)
+	rows, err := s.Store.BucketActivityHours(ctx, ns, bucket, since, hours)
 	if err != nil {
 		return ActivityHistory{}, err
 	}
 	out := ActivityHistory{Namespace: ns, Bucket: bucket, Since: since, Hours: []ActivityHour{}, Note: HistoryNote}
 	for _, h := range rows {
-		if h.Bucket != bucket {
-			continue
-		}
 		out.Hours = append(out.Hours, ActivityHour{
 			Hour:          h.HourBucket.UTC(),
 			Samples:       h.Samples,

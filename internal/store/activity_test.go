@@ -108,6 +108,22 @@ func TestActivityHourlyRollup(t *testing.T) {
 			if len(other) != 0 {
 				t.Fatalf("another namespace leaked rows: %+v", other)
 			}
+			// Bucket history must never materialize sibling buckets, and its
+			// result count must remain bounded by the caller's validated window.
+			selected, err := st.BucketActivityHours(ctx, ns, "bkt-b", time.Time{}, 2)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(selected) != 1 || selected[0].Bucket != "bkt-b" {
+				t.Fatalf("bucket history = %+v, want only bkt-b", selected)
+			}
+			capped, err := st.BucketActivityHours(ctx, ns, "bkt-a", time.Time{}, 1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(capped) != 1 || !capped[0].HourBucket.Equal(hour) {
+				t.Fatalf("capped bucket history = %+v, want the oldest one row", capped)
+			}
 
 			sum := SummarizeHours(rows)
 			a := sum["bkt-a"]

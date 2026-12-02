@@ -137,6 +137,10 @@ func (m *MariaDB) ActivityHours(ctx context.Context, namespace string, since tim
 	return queryActivityHours(ctx, m.db, namespace, since)
 }
 
+func (m *MariaDB) BucketActivityHours(ctx context.Context, namespace, bucket string, since time.Time, limit int) ([]ActivityHour, error) {
+	return queryBucketActivityHours(ctx, m.db, namespace, bucket, since, limit)
+}
+
 func (m *MariaDB) PruneActivity(ctx context.Context, cutoff time.Time) (int64, error) {
 	return pruneActivity(ctx, m.db, cutoff)
 }

@@ -143,6 +143,29 @@ func (m *Mem) ActivityHours(_ context.Context, namespace string, since time.Time
 	return out, nil
 }
 
+func (m *Mem) BucketActivityHours(_ context.Context, namespace, bucket string, since time.Time, limit int) ([]ActivityHour, error) {
+	if err := validateBucketActivityLimit(limit); err != nil {
+		return nil, err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	since = since.UTC()
+	var out []ActivityHour
+	for _, r := range m.hours {
+		if r.Namespace != namespace || r.Bucket != bucket || r.HourBucket.Before(since) {
+			continue
+		}
+		out = append(out, r)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].HourBucket.Before(out[j].HourBucket)
+	})
+	if len(out) > limit {
+		out = out[:limit]
+	}
+	return out, nil
+}
+
 func (m *Mem) PruneActivity(_ context.Context, cutoff time.Time) (int64, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
