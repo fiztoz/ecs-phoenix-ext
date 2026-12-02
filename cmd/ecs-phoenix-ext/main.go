@@ -89,6 +89,7 @@ func run() error {
 		Addr:              cfg.ListenAddr,
 		Handler:           srv.Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       30 * time.Second,
 	}
 	httpErr := make(chan error, 1)
 	go func() {
