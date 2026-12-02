@@ -132,7 +132,9 @@ func (s *Server) register(mux *http.ServeMux, prefix string) {
 	mux.HandleFunc("GET "+p+"/health/live", s.securityHeaders(s.handleLive))
 	mux.HandleFunc("GET "+p+"/health/ready", s.securityHeaders(s.handleReady))
 	mux.HandleFunc("GET "+p+"/health/quota", s.securityHeaders(s.handleQuotaAll))
-	mux.HandleFunc("GET "+p+"/health/quota/{bucket}", s.securityHeaders(s.handleQuotaBucket))
+	// Keep the legacy per-bucket path usable by monitors, but report only the
+	// aggregate result so an open probe cannot reveal bucket membership.
+	mux.HandleFunc("GET "+p+"/health/quota/{bucket}", s.securityHeaders(s.handleQuotaAll))
 
 	// UI-token-guarded routes (open when UI_TOKEN is empty).
 	mux.HandleFunc("GET "+p+"/", s.securityHeaders(s.uiAuth(s.handleDashboard)))
@@ -302,36 +304,17 @@ func (s *Server) handleQuotaAll(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	if snap.NamespaceConfirmedOver {
 		w.WriteHeader(http.StatusServiceUnavailable)
-		_, _ = fmt.Fprintf(w, "namespace over quota (%d consecutive samples)", snap.NamespaceOverStreak)
+		_, _ = w.Write([]byte("over quota"))
 		return
 	}
 	for _, b := range snap.Buckets {
 		if b.ConfirmedOver {
 			w.WriteHeader(http.StatusServiceUnavailable)
-			_, _ = fmt.Fprintf(w, "bucket %s over quota (%d consecutive samples)", b.Name, b.OverStreak)
+			_, _ = w.Write([]byte("over quota"))
 			return
 		}
 	}
 	_, _ = w.Write([]byte("ok"))
-}
-
-func (s *Server) handleQuotaBucket(w http.ResponseWriter, r *http.Request) {
-	name := r.PathValue("bucket")
-	snap := s.deps.Snapshots.Snapshot()
-	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-	for _, b := range snap.Buckets {
-		if b.Name == name {
-			if b.ConfirmedOver {
-				w.WriteHeader(http.StatusServiceUnavailable)
-				_, _ = fmt.Fprintf(w, "bucket %s over quota", name)
-				return
-			}
-			_, _ = w.Write([]byte("ok"))
-			return
-		}
-	}
-	// Unknown bucket: 404 without leaking other namespaces.
-	http.Error(w, "unknown bucket", http.StatusNotFound)
 }
 
 // --- icon ---
