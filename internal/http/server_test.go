@@ -27,12 +27,13 @@ func (f *fakeSnap) StaleThreshold() time.Duration { return f.th }
 func newTestServer(t *testing.T, snap poller.Snapshot, mem *store.Mem, ui string) *Server {
 	t.Helper()
 	s, err := New(Deps{
-		Namespace: "prod-ns",
-		BasePath:  "/",
-		UIToken:   ui,
-		Snapshots: &fakeSnap{snap: snap, th: time.Hour},
-		Store:     mem,
-		Log:       slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Namespace:          "prod-ns",
+		BasePath:           "/",
+		UIToken:            ui,
+		AllowAnonymousRead: ui == "", // Ordinary handler tests opt into development mode.
+		Snapshots:          &fakeSnap{snap: snap, th: time.Hour},
+		Store:              mem,
+		Log:                slog.New(slog.NewTextHandler(io.Discard, nil)),
 	})
 	if err != nil {
 		t.Fatalf("New: %v", err)
@@ -281,6 +282,42 @@ func TestUITokenGuard(t *testing.T) {
 	}
 }
 
+func TestAuthenticationFailsClosedByDefault(t *testing.T) {
+	s, err := New(Deps{
+		Namespace: "prod-ns",
+		BasePath:  "/",
+		Snapshots: &fakeSnap{snap: goodSnapshot(), th: time.Hour},
+		Store:     store.NewMem(),
+		Log:       slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	for _, tc := range []struct {
+		method string
+		path   string
+	}{
+		{http.MethodGet, "/"},
+		{http.MethodGet, "/wallboard"},
+		{http.MethodGet, "/api/buckets"},
+		{http.MethodGet, "/api/v1/namespace"},
+		{http.MethodPost, "/mcp"},
+	} {
+		rr := httptest.NewRecorder()
+		s.Handler().ServeHTTP(rr, httptest.NewRequest(tc.method, tc.path, nil))
+		if rr.Code != http.StatusUnauthorized {
+			t.Errorf("%s %s = %d, want 401", tc.method, tc.path, rr.Code)
+		}
+	}
+
+	rr := httptest.NewRecorder()
+	s.Handler().ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/health/live", nil))
+	if rr.Code != http.StatusOK {
+		t.Errorf("health live = %d, want 200", rr.Code)
+	}
+}
+
 // The Phoenix iframe flow: the gated /frame redirect arrives once with the
 // credential in the query, and every later navigation (wallboard link, form
 // POST) must keep working off the exchanged session cookie alone.
@@ -388,7 +425,7 @@ func TestUITokenRedirectRemovesEquivalentQueryKeys(t *testing.T) {
 	}
 }
 
-// With UI_TOKEN unset no cookie is ever issued — the UI is open.
+// Explicit anonymous development mode does not issue an authentication cookie.
 func TestUITokenCookieNotSetWhenOpen(t *testing.T) {
 	s := newTestServer(t, goodSnapshot(), store.NewMem(), "")
 	rr := httptest.NewRecorder()

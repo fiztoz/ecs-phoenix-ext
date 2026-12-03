@@ -73,7 +73,7 @@ func call(t *testing.T, cs *mcp.ClientSession, name string, args any) *mcp.CallT
 }
 
 func TestMCPInitialize(t *testing.T) {
-	cs := mustConnect(t, newIdentityServer(t, "", false), nil)
+	cs := mustConnect(t, newIdentityServer(t, "", false, true), nil)
 	init := cs.InitializeResult()
 	if init.ServerInfo.Name != "ecs-phoenix-ext" {
 		t.Errorf("serverInfo = %+v", init.ServerInfo)
@@ -84,7 +84,7 @@ func TestMCPInitialize(t *testing.T) {
 }
 
 func TestMCPToolsFollowScopes(t *testing.T) {
-	s := newIdentityServer(t, "", true)
+	s := newIdentityServer(t, "", true, false)
 
 	cs := mustConnect(t, s, map[string]string{identity.Header: phoenixToken("read")})
 	res, err := cs.ListTools(context.Background(), nil)
@@ -111,7 +111,7 @@ func TestMCPToolsFollowScopes(t *testing.T) {
 }
 
 func TestMCPToolCalls(t *testing.T) {
-	cs := mustConnect(t, newIdentityServer(t, "", false), nil)
+	cs := mustConnect(t, newIdentityServer(t, "", false, true), nil)
 
 	res := call(t, cs, "ecs_list_buckets", map[string]any{"sort": "activity", "hot_only": true})
 	if res.IsError {
@@ -173,7 +173,7 @@ func TestMCPToolCalls(t *testing.T) {
 }
 
 func TestMCPTransportEdges(t *testing.T) {
-	s := newIdentityServer(t, "", false)
+	s := newIdentityServer(t, "", false, true)
 	post := func(hdr map[string]string, body string) int {
 		req := httptest.NewRequest(http.MethodPost, "/storage/mcp", strings.NewReader(body))
 		req.Header.Set("Content-Type", "application/json")
@@ -204,7 +204,7 @@ func TestMCPTransportEdges(t *testing.T) {
 }
 
 func TestMCPRequiresAuth(t *testing.T) {
-	s := newIdentityServer(t, "tok", false)
+	s := newIdentityServer(t, "tok", false, false)
 	if _, err := connect(t, s, nil); err == nil {
 		t.Fatal("unauthenticated MCP connect succeeded")
 	}

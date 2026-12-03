@@ -20,8 +20,8 @@ import (
 //     fail loudly instead of silently downgrading.
 //  2. UI_TOKEN set: Bearer or the session cookie grants read. Query
 //     parameters are not accepted here; API clients have headers.
-//  3. Neither PHOENIX_IDENTITY_SECRET nor UI_TOKEN set: open read, matching
-//     the legacy /api/buckets behaviour.
+//  3. Neither PHOENIX_IDENTITY_SECRET nor UI_TOKEN set: refuse the request,
+//     unless development-only anonymous reads were explicitly enabled.
 //
 // With only PHOENIX_IDENTITY_SECRET set, direct (un-proxied) calls are 401.
 func (s *Server) callerAuth(scope string, next http.HandlerFunc) http.HandlerFunc {
@@ -47,7 +47,7 @@ func (s *Server) callerAuth(scope string, next http.HandlerFunc) http.HandlerFun
 				return
 			}
 			who = identity.Principal{Subject: "ui-token", Kind: "ui_token", Scopes: []string{identity.ScopeRead}}
-		case s.deps.Identity == nil:
+		case s.deps.Identity == nil && s.deps.AllowAnonymousRead:
 			who = identity.Principal{Subject: "anonymous", Kind: "anonymous", Scopes: []string{identity.ScopeRead}}
 		default:
 			unauthorized(w)

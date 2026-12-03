@@ -38,8 +38,11 @@ type Config struct {
 	UIToken        string `env:"UI_TOKEN"`
 	// PhoenixIdentitySecret verifies the X-Phoenix-Identity JWT the Phoenix
 	// extension gateway signs per proxied request (HS256, >= 32 bytes). Empty
-	// refuses the header; /api/v1 and /mcp then fall back to UI_TOKEN.
+	// refuses the header; protected routes then fall back to UI_TOKEN.
 	PhoenixIdentitySecret string `env:"PHOENIX_IDENTITY_SECRET"`
+	// AllowAnonymousRead is a development-only escape hatch. Production
+	// deployments must configure UI_TOKEN or PHOENIX_IDENTITY_SECRET.
+	AllowAnonymousRead bool `env:"ALLOW_ANONYMOUS_READ" envDefault:"false"`
 	// PhoenixExtensionID is the aud claim the gateway must sign for: this
 	// extension's id in Phoenix's extension catalog.
 	PhoenixExtensionID string `env:"PHOENIX_EXTENSION_ID" envDefault:"ecs-phoenix-ext"`
@@ -92,6 +95,9 @@ func Load() (*Config, error) {
 
 	if cfg.PhoenixIdentitySecret != "" && len(cfg.PhoenixIdentitySecret) < 32 {
 		return nil, fmt.Errorf("config: PHOENIX_IDENTITY_SECRET must be at least 32 bytes")
+	}
+	if cfg.UIToken == "" && cfg.PhoenixIdentitySecret == "" && !cfg.AllowAnonymousRead {
+		return nil, fmt.Errorf("config: set UI_TOKEN or PHOENIX_IDENTITY_SECRET; ALLOW_ANONYMOUS_READ=true is for local development only")
 	}
 	cfg.PhoenixExtensionID = strings.TrimSpace(cfg.PhoenixExtensionID)
 	if cfg.PhoenixExtensionID == "" {
