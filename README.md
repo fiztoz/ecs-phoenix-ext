@@ -178,8 +178,8 @@ no live-ECS smoke suite in this repo.
 | `DATABASE_ENGINE` | no | inferred | `mariadb` or `sqlite` |
 | `BASE_PATH` | no | `/storage` | Path prefix behind Ingress `/storage` |
 | `PUBLIC_URL` | no | — | Optional absolute URL for logs |
-| `UI_TOKEN` | one authenticator required | empty | Extension bearer credential. An authenticated dashboard request establishes a Secure, HttpOnly, `SameSite=Lax` session cookie scoped to `BASE_PATH`. Health probes stay open. |
-| `PHOENIX_IDENTITY_SECRET` | one authenticator required | empty | HS256 secret (≥ 32 bytes) shared with the Phoenix extension gateway, used to verify `X-Phoenix-Identity` on dashboard, `/api/v1`, and `/mcp` routes. Empty refuses that header. See [Programmatic API and MCP](#programmatic-api-and-mcp) |
+| `UI_TOKEN` | optional with gateway identity or ticket mode | empty | Extension bearer credential. An authenticated dashboard request establishes a Secure, HttpOnly, `SameSite=Lax` session cookie scoped to `BASE_PATH`. Health probes stay open. |
+| `PHOENIX_IDENTITY_SECRET` | optional with UI token or ticket mode | empty | HS256 secret (≥ 32 bytes) shared with the Phoenix extension gateway, used to verify `X-Phoenix-Identity` on dashboard, `/api/v1`, and `/mcp` routes. Empty refuses that header. See [Programmatic API and MCP](#programmatic-api-and-mcp) |
 | `ALLOW_ANONYMOUS_READ` | no | `false` | Development-only opt-in for unauthenticated telemetry when neither authenticator is configured. Never enable on an ingress deployment |
 | `PHOENIX_EXTENSION_ID` | no | `ecs-phoenix-ext` | The `aud` the gateway must sign for: this extension's id in Phoenix's catalog |
 | `LOG_LEVEL` | no | `info` | slog level |
@@ -242,7 +242,7 @@ Then add Phoenix HTTP monitors against:
 - `{base}/health/ready` — ECS management plane unreachable
 - `{base}/health/quota` — a bucket or namespace is confirmed over quota
 
-### Phoenix iframe + UI_TOKEN
+### Existing Phoenix iframe and UI token
 
 The current Phoenix chart rejects the retired `extensions[].uiToken` setting.
 After checking the user's extension access, `GET /api/extensions/{id}/frame`
@@ -261,6 +261,62 @@ stroke-drawn `currentColor` bucket with fill level, so it adapts to light
 and dark sidebars.
 
 Quota overage is not an outage: it must not flip the `s3` heartbeat DOWN.
+
+### Opt-in single-use Phoenix launches
+
+A ticket-capable Phoenix installation can open this receiver in a same-origin
+HTTPS iframe without sending a long-lived credential to the browser. Deploy
+the updated ECS receiver on **all** replicas first, with the default launch
+mode retained. Phoenix v0.6.10 supports the credential-free ingress mode.
+Ticket issuance requires the Phoenix hub, chart and SPA that implement the
+[extension launch contract](https://github.com/fiztoz/uptime-phoenix/issues/332).
+
+For the ticket-enabled registration, configure the following on each ECS replica:
+
+| Variable | Value |
+|---|---|
+| `PHOENIX_LAUNCH_MODE` | `ticket-v1` |
+| `BASE_PATH` | Registered launch path, e.g. `/storage` |
+| `PHOENIX_LAUNCH_EXTENSION_ID` | The exact Phoenix registration ID |
+| `PHOENIX_LAUNCH_ORIGIN` | Public Phoenix origin, e.g. `https://phoenix.example.com` |
+| `PHOENIX_LAUNCH_REDEEM_URL` | Fixed, trusted HTTPS URL ending in `/api/internal/extension-launch/v1/redeem` |
+| `PHOENIX_LAUNCH_SECRET_FILE` | Read-only mounted Secret file with the dedicated receiver credential registered in Phoenix |
+| `PHOENIX_LAUNCH_SESSION_KEY_FILE` | Read-only mounted Secret file with a different, receiver-private session key, identical across ECS replicas |
+
+Generate each key independently from 32 random bytes, formatted as unpadded
+base64url. Keep these secrets separate from the ECS management password, UI
+token and gateway identity secret. Keep anonymous reads disabled. Allow
+outbound HTTPS from ECS to the specific redemption service or ingress and
+trust its certificate using the system CA bundle (or a mounted system bundle
+via `SSL_CERT_FILE`). Terminate HTTPS at the public ingress, preserve the
+original Host, route the complete `BASE_PATH` without rewriting it, and
+exclude form bodies, credentials and cookies from ingress and application logs.
+Keep the public Phoenix page's referrer policy at its default
+`strict-origin-when-cross-origin` so the parent form sends its Origin. The
+receiver sets `Referrer-Policy: no-referrer` on the exchange and response.
+
+The standalone reference manifest enables the existing UI-token profile. An
+operator choosing ticket-only dashboards can remove its required `UI_TOKEN`
+env entry after configuring and mounting both ticket key files. Leave a
+programmatic identity or API bearer configured when those clients are needed.
+
+After all three Phoenix components support `ticket-v1`, opt in the ECS
+registration. The browser POSTs the one-use, 60-second ticket to
+`/storage/session`. Successful redemption redirects to `/storage/` and
+sets a fresh five-minute, nonrenewable, host-only `ecs_dashboard_session`
+cookie scoped to `/storage` with `Secure`, `HttpOnly`, `SameSite=None` and
+`Partitioned`. The cookie opens the dashboard and wallboard across replicas.
+API and MCP clients keep their independent credentials. Health monitors use
+the existing public health endpoints. An expired or rejected launch displays
+a prompt to reopen the dashboard from Phoenix.
+
+After changing either mounted secret, restart every affected replica. For
+receiver credential rotation, register the new verifier in Phoenix first and
+retain the old verifier until every ECS replica has picked up the new file.
+Session-key rotation invalidates existing dashboard cookies. To roll back,
+coordinate changing both the registration and receivers back to ingress mode
+and restore its independent authentication. Ticket-mode failures never use a
+legacy URL token.
 
 ## Programmatic API and MCP
 

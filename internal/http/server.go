@@ -10,6 +10,7 @@ import (
 	"html/template"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -29,8 +30,16 @@ type SnapshotSource interface {
 	StaleThreshold() time.Duration
 }
 
+// DashboardLaunch exchanges a single-use Phoenix ticket and verifies the
+// resulting read-only dashboard session; it is never consulted by callerAuth.
+type DashboardLaunch interface {
+	Exchange(http.ResponseWriter, *http.Request)
+	HasSession(*http.Request) bool
+}
+
 // Deps wires the server.
 type Deps struct {
+	Launch    DashboardLaunch
 	Namespace string
 	BasePath  string // e.g. "/storage"; "/" for local dev
 	UIToken   string // empty falls back to Phoenix identity (health is always open)
@@ -124,6 +133,18 @@ func (s *Server) Handler() http.Handler {
 	if s.deps.BasePath != "/" {
 		s.register(mux, "/")
 	}
+	if s.deps.Launch != nil {
+		// Reject old credential-bearing links before ServeMux canonicalizes a path
+		// or appends a slash: no redirect may copy an incoming credential.
+		return s.securityHeaders(func(w http.ResponseWriter, r *http.Request) {
+			q, err := url.ParseQuery(r.URL.RawQuery)
+			if err != nil || q.Has("ticket") || q.Has("ui_token") {
+				s.relaunch(w, http.StatusBadRequest)
+				return
+			}
+			mux.ServeHTTP(w, r)
+		})
+	}
 	return mux
 }
 
@@ -139,15 +160,22 @@ func (s *Server) register(mux *http.ServeMux, prefix string) {
 	// aggregate result so an open probe cannot reveal bucket membership.
 	mux.HandleFunc("GET "+p+"/health/quota/{bucket}", s.securityHeaders(s.handleQuotaAll))
 
-	// UI routes accept either configured authenticator and otherwise fail
-	// closed unless development-only anonymous reads were explicitly enabled.
-	mux.HandleFunc("GET "+p+"/", s.securityHeaders(s.uiAuth(s.handleDashboard)))
-	mux.HandleFunc("GET "+p+"/wallboard", s.securityHeaders(s.uiAuth(s.handleWallboard)))
-	mux.HandleFunc("GET "+p+"/api/buckets", s.securityHeaders(s.uiAuth(s.handleAPIBuckets)))
-
-	// Programmatic API and MCP: per-caller scopes (see callerAuth).
+	// Programmatic API and MCP use their own credentials. The new dashboard
+	// cookie cannot authenticate query APIs, even those used by legacy clients.
 	read := func(h http.HandlerFunc) http.HandlerFunc {
 		return s.securityHeaders(s.callerAuth(identity.ScopeRead, h))
+	}
+	if s.deps.Launch != nil {
+		if prefix == s.deps.BasePath {
+			mux.HandleFunc("POST "+p+"/session", s.securityHeaders(s.deps.Launch.Exchange))
+			mux.HandleFunc("GET "+p+"/{$}", s.securityHeaders(s.ticketDashboard(s.handleDashboard)))
+			mux.HandleFunc("GET "+p+"/wallboard", s.securityHeaders(s.ticketDashboard(s.handleWallboard)))
+		}
+		mux.HandleFunc("GET "+p+"/api/buckets", read(s.handleAPIBuckets))
+	} else {
+		mux.HandleFunc("GET "+p+"/", s.securityHeaders(s.uiAuth(s.handleDashboard)))
+		mux.HandleFunc("GET "+p+"/wallboard", s.securityHeaders(s.uiAuth(s.handleWallboard)))
+		mux.HandleFunc("GET "+p+"/api/buckets", s.securityHeaders(s.uiAuth(s.handleAPIBuckets)))
 	}
 	mux.HandleFunc("GET "+p+"/api/v1/whoami", read(s.handleV1WhoAmI))
 	mux.HandleFunc("GET "+p+"/api/v1/namespace", read(s.handleV1Namespace))
@@ -160,6 +188,21 @@ func (s *Server) register(mux *http.ServeMux, prefix string) {
 	for _, m := range []string{"POST", "GET", "DELETE"} {
 		mux.HandleFunc(m+" "+p+"/mcp", mcpHandler)
 	}
+}
+
+// ticketDashboard is applied only to the registered server-rendered views.
+func (s *Server) ticketDashboard(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if !s.deps.Launch.HasSession(r) {
+			s.relaunch(w, http.StatusUnauthorized)
+			return
+		}
+		next(w, r)
+	}
+}
+
+func (s *Server) relaunch(w http.ResponseWriter, status int) {
+	http.Error(w, "Launch the ECS dashboard again from Phoenix.", status)
 }
 
 // securityHeaders sets the locked header set on every response.

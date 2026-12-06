@@ -8,6 +8,8 @@ import (
 	"time"
 
 	"github.com/caarlos0/env/v11"
+
+	"github.com/fiztoz/ecs-phoenix-ext/internal/launchticket"
 )
 
 // Config is the full environment surface of ecs-phoenix-ext.
@@ -36,6 +38,8 @@ type Config struct {
 	BasePath       string `env:"BASE_PATH" envDefault:"/storage"`
 	PublicURL      string `env:"PUBLIC_URL"`
 	UIToken        string `env:"UI_TOKEN"`
+	// LaunchReceiver is present only for a fully configured ticket-v1 registration.
+	LaunchReceiver *launchticket.Receiver `env:"-"`
 	// PhoenixIdentitySecret verifies the X-Phoenix-Identity JWT the Phoenix
 	// extension gateway signs per proxied request (HS256, >= 32 bytes). Empty
 	// refuses the header; protected routes then fall back to UI_TOKEN.
@@ -81,6 +85,15 @@ func Load() (*Config, error) {
 		return nil, fmt.Errorf("config: ECS_ACTIVITY_RETENTION must be <= 2160h (90 days), got %s", cfg.ActivityRetention)
 	}
 
+	// The ticket registration must bind the exact canonical operator-supplied
+	// path. Legacy mode keeps its existing path normalization below.
+	cfg.LaunchReceiver, err = launchticket.FromEnv(cfg.BasePath, "ecs_dashboard_session")
+	if err != nil {
+		return nil, fmt.Errorf("config: %w", err)
+	}
+	if cfg.LaunchReceiver != nil && cfg.AllowAnonymousRead {
+		return nil, fmt.Errorf("config: ticket-v1 requires ALLOW_ANONYMOUS_READ=false")
+	}
 	cfg.BasePath = strings.TrimSpace(cfg.BasePath)
 	if cfg.BasePath == "" {
 		cfg.BasePath = "/"
@@ -96,7 +109,7 @@ func Load() (*Config, error) {
 	if cfg.PhoenixIdentitySecret != "" && len(cfg.PhoenixIdentitySecret) < 32 {
 		return nil, fmt.Errorf("config: PHOENIX_IDENTITY_SECRET must be at least 32 bytes")
 	}
-	if cfg.UIToken == "" && cfg.PhoenixIdentitySecret == "" && !cfg.AllowAnonymousRead {
+	if cfg.LaunchReceiver == nil && cfg.UIToken == "" && cfg.PhoenixIdentitySecret == "" && !cfg.AllowAnonymousRead {
 		return nil, fmt.Errorf("config: set UI_TOKEN or PHOENIX_IDENTITY_SECRET; ALLOW_ANONYMOUS_READ=true is for local development only")
 	}
 	cfg.PhoenixExtensionID = strings.TrimSpace(cfg.PhoenixExtensionID)
