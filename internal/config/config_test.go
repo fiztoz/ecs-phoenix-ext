@@ -1,6 +1,10 @@
 package config
 
 import (
+	"bytes"
+	"encoding/base64"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -197,5 +201,31 @@ func TestLoadAllowsExplicitDevelopmentAnonymousRead(t *testing.T) {
 	}
 	if !cfg.AllowAnonymousRead {
 		t.Fatal("ALLOW_ANONYMOUS_READ was not preserved")
+	}
+}
+
+func TestLoadTicketOnlyReceiver(t *testing.T) {
+	setRequiredEnv(t, "https://ecs.test:4443")
+	t.Setenv("UI_TOKEN", "")
+	t.Setenv("PHOENIX_LAUNCH_MODE", "ticket-v1")
+	t.Setenv("PHOENIX_LAUNCH_ORIGIN", "https://dashboard.test")
+	t.Setenv("PHOENIX_LAUNCH_EXTENSION_ID", "ecs-phoenix-ext")
+	t.Setenv("PHOENIX_LAUNCH_REDEEM_URL", "https://phoenix.internal/api/internal/extension-launch/v1/redeem")
+	t.Setenv("BASE_PATH", "/storage")
+	for i, name := range []string{"PHOENIX_LAUNCH_SECRET_FILE", "PHOENIX_LAUNCH_SESSION_KEY_FILE"} {
+		path := filepath.Join(t.TempDir(), "fixture")
+		key := base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{byte(i + 1)}, 32))
+		if err := os.WriteFile(path, []byte(key+"\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv(name, path)
+	}
+	cfg, err := Load()
+	if err != nil || cfg.LaunchReceiver == nil {
+		t.Fatalf("ticket-only config: %v", err)
+	}
+	t.Setenv("ALLOW_ANONYMOUS_READ", "true")
+	if _, err := Load(); err == nil {
+		t.Fatal("anonymous fallback enabled in ticket profile")
 	}
 }

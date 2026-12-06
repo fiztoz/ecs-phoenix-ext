@@ -22,6 +22,9 @@ func newHTTPServer(cfg *config.Config, p *poller.Poller, st store.Store, log *sl
 		Store:     st,
 		Log:       log,
 	}
+	if cfg.LaunchReceiver != nil {
+		deps.Launch = cfg.LaunchReceiver
+	}
 	deps.UIToken = cfg.UIToken
 	deps.AllowAnonymousRead = cfg.AllowAnonymousRead
 	deps.Version = version
