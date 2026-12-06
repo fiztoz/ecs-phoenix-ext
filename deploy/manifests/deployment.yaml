@@ -50,9 +50,8 @@ spec:
                   key: dsn
             - name: BASE_PATH
               value: /storage
-            # Required by this reference deployment. Use the same value for
-            # Phoenix extensions[].uiToken so the gated iframe hand-off and
-            # direct API clients authenticate consistently.
+            # ECS dashboard credential. Current Phoenix frame redirects contain
+            # only the extension path.
             - name: UI_TOKEN
               valueFrom:
                 secretKeyRef:
