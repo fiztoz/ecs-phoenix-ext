@@ -180,8 +180,8 @@ func (s *Server) securityHeaders(next http.HandlerFunc) http.HandlerFunc {
 // Health endpoints are deliberately NOT behind this guard: Phoenix HTTP
 // monitors hit them without a Bearer token.
 //
-// Credential hand-off: a valid Authorization: Bearer or ui_token query parameter
-// (the form Phoenix's gated /frame redirect uses) is exchanged for a session
+// Credential hand-off: a valid Authorization: Bearer or legacy ui_token
+// parameter is exchanged for a session
 // cookie carrying an opaque random id (never the credential itself), because
 // the extension's own links and subsequent navigations cannot carry the
 // token forward. The iframe embedding Phoenix is same-host, so the

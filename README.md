@@ -178,7 +178,7 @@ no live-ECS smoke suite in this repo.
 | `DATABASE_ENGINE` | no | inferred | `mariadb` or `sqlite` |
 | `BASE_PATH` | no | `/storage` | Path prefix behind Ingress `/storage` |
 | `PUBLIC_URL` | no | — | Optional absolute URL for logs |
-| `UI_TOKEN` | one authenticator required | empty | If set, dashboard/API require `Authorization: Bearer …` or a `ui_token` query parameter. A valid credential is exchanged for a Secure, HttpOnly `SameSite=Lax` session cookie (`ecs_ui_session`, scoped to `BASE_PATH`) carrying an opaque random session id — never the credential itself — backed by an in-memory store (single-replica deployment; sessions are lost on restart, so relaunch via Phoenix to re-issue one, or use the Bearer header). This is what makes the Phoenix iframe flow work end-to-end. Health stays open |
+| `UI_TOKEN` | one authenticator required | empty | Extension bearer credential. An authenticated dashboard request establishes a Secure, HttpOnly, `SameSite=Lax` session cookie scoped to `BASE_PATH`. Health probes stay open. |
 | `PHOENIX_IDENTITY_SECRET` | one authenticator required | empty | HS256 secret (≥ 32 bytes) shared with the Phoenix extension gateway, used to verify `X-Phoenix-Identity` on dashboard, `/api/v1`, and `/mcp` routes. Empty refuses that header. See [Programmatic API and MCP](#programmatic-api-and-mcp) |
 | `ALLOW_ANONYMOUS_READ` | no | `false` | Development-only opt-in for unauthenticated telemetry when neither authenticator is configured. Never enable on an ingress deployment |
 | `PHOENIX_EXTENSION_ID` | no | `ecs-phoenix-ext` | The `aud` the gateway must sign for: this extension's id in Phoenix's catalog |
@@ -244,22 +244,17 @@ Then add Phoenix HTTP monitors against:
 
 ### Phoenix iframe + UI_TOKEN
 
-Phoenix embeds the dashboard in an iframe via its gated
-`GET /api/extensions/{id}/frame` endpoint. When the Phoenix chart sets
-`extensions[].uiToken` (rendered into Phoenix's `PHOENIX_EXTENSIONS`
-Secret), the redirect arrives once as `{base}/?ui_token=…`; this server
-swaps it for the HTTPS-only `ecs_ui_session` cookie and returns a 303 to
-the same path without `ui_token`. Later navigation uses the cookie, which
-carries an opaque random session id, not the credential. Deploy behind TLS
-for browser sessions. Sessions
-live in an in-memory store suited to the single-replica deployment. A
-restart drops them: a pre-restart cookie stops validating and the user
-re-launches via Phoenix (the hand-off re-issues a session) or sends the
-Authorization header, which is stateless and unaffected. Only users holding
-Phoenix's `can_view_extensions` capability ever receive the redirect. Note
-that direct navigation to `{base}/` with `UI_TOKEN` set still requires the
-Bearer header or token parameter — this extension authenticates itself;
-Phoenix only gates discovery and launch.
+The current Phoenix chart rejects the retired `extensions[].uiToken` setting.
+After checking the user's extension access, `GET /api/extensions/{id}/frame`
+redirects to the configured dashboard path without credentials. Opening the
+sidebar therefore requires the browser to already have an ECS dashboard
+session or the request to carry credentials accepted by ECS.
+
+With `UI_TOKEN` configured, an HTTPS dashboard request authenticated with
+`Authorization: Bearer …` establishes the `ecs_ui_session` cookie. Its
+opaque ID is stored in memory on the issuing replica. Authenticate again after
+a restart. The extension still accepts the query-token handoff from older
+Phoenix installations and redirects those requests to a clean URL.
 
 For the sidebar tab icon, Phoenix can use `{base}/icon.svg` — a
 stroke-drawn `currentColor` bucket with fill level, so it adapts to light
