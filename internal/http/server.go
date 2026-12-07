@@ -133,19 +133,17 @@ func (s *Server) Handler() http.Handler {
 	if s.deps.BasePath != "/" {
 		s.register(mux, "/")
 	}
-	if s.deps.Launch != nil {
-		// Reject old credential-bearing links before ServeMux canonicalizes a path
-		// or appends a slash: no redirect may copy an incoming credential.
-		return s.securityHeaders(func(w http.ResponseWriter, r *http.Request) {
-			q, err := url.ParseQuery(r.URL.RawQuery)
-			if err != nil || q.Has("ticket") || q.Has("ui_token") {
-				s.relaunch(w, http.StatusBadRequest)
-				return
-			}
-			mux.ServeHTTP(w, r)
-		})
-	}
-	return mux
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Reject credentials before ServeMux can copy a query into a redirect.
+		q, err := url.ParseQuery(r.URL.RawQuery)
+		if err != nil || q.Has("ui_token") || q.Has("ticket") {
+			s.securityHeaders(func(w http.ResponseWriter, _ *http.Request) {
+				http.Error(w, "Invalid URL. Open the dashboard from Phoenix or your authenticated ingress.", http.StatusBadRequest)
+			})(w, r)
+			return
+		}
+		mux.ServeHTTP(w, r)
+	})
 }
 
 func (s *Server) register(mux *http.ServeMux, prefix string) {
@@ -223,21 +221,11 @@ func (s *Server) securityHeaders(next http.HandlerFunc) http.HandlerFunc {
 // Health endpoints are deliberately NOT behind this guard: Phoenix HTTP
 // monitors hit them without a Bearer token.
 //
-// Credential hand-off: a valid Authorization: Bearer or legacy ui_token
-// parameter is exchanged for a session
-// cookie carrying an opaque random id (never the credential itself), because
-// the extension's own links and subsequent navigations cannot carry the
-// token forward. The iframe embedding Phoenix is same-host, so the
-// cookie is first-party; SameSite=Lax keeps cross-site top-level POSTs from
-// replaying it.
-// Query hand-offs redirect to the same path without ui_token.
+// A valid Authorization: Bearer header can establish a UI session cookie
+// for subsequent navigation. Reusable UI credentials are never accepted in
+// a URL or form; the Phoenix ticket exchange is a separate handler.
 func (s *Server) uiAuth(next http.HandlerFunc) http.HandlerFunc {
-	serveClean := func(w http.ResponseWriter, r *http.Request) {
-		if !redirectWithoutUIToken(w, r) {
-			next(w, r)
-		}
-	}
-	withIdentity := s.callerAuth(identity.ScopeRead, serveClean)
+	withIdentity := s.callerAuth(identity.ScopeRead, next)
 	return func(w http.ResponseWriter, r *http.Request) {
 		// A supplied Phoenix identity is authoritative and never falls back to
 		// UI_TOKEN if it is invalid or lacks read scope.
@@ -248,7 +236,7 @@ func (s *Server) uiAuth(next http.HandlerFunc) http.HandlerFunc {
 		want := s.deps.UIToken
 		if want == "" {
 			if s.deps.AllowAnonymousRead && s.deps.Identity == nil {
-				serveClean(w, r)
+				next(w, r)
 				return
 			}
 			s.uiAuthError(w, r, http.StatusUnauthorized, "unauthorized")
@@ -257,15 +245,10 @@ func (s *Server) uiAuth(next http.HandlerFunc) http.HandlerFunc {
 		// Session cookie from an earlier hand-off: an opaque id backed by
 		// the in-memory store, not the credential.
 		if c, err := r.Cookie(uiCookieName); err == nil && s.sessions.valid(c.Value) {
-			serveClean(w, r)
+			next(w, r)
 			return
 		}
 		got := bearerToken(r)
-		if got == "" {
-			if err := r.ParseForm(); err == nil {
-				got = r.Form.Get("ui_token")
-			}
-		}
 		if got == "" || subtle.ConstantTimeCompare([]byte(got), []byte(want)) != 1 {
 			s.uiAuthError(w, r, http.StatusUnauthorized, "unauthorized")
 			return
@@ -287,25 +270,8 @@ func (s *Server) uiAuth(next http.HandlerFunc) http.HandlerFunc {
 			SameSite: http.SameSiteLaxMode,
 			MaxAge:   12 * 60 * 60,
 		})
-		serveClean(w, r)
+		next(w, r)
 	}
-}
-
-// redirectWithoutUIToken replaces an authenticated query hand-off with a
-// same-path URL that preserves unrelated query parameters. URL.Query decodes
-// parameter names before Del, so encoded and repeated ui_token keys are all
-// removed from the redirect target.
-func redirectWithoutUIToken(w http.ResponseWriter, r *http.Request) bool {
-	query := r.URL.Query()
-	if _, ok := query["ui_token"]; !ok {
-		return false
-	}
-	query.Del("ui_token")
-	cleanURL := *r.URL
-	cleanURL.RawQuery = query.Encode()
-	cleanURL.ForceQuery = false
-	http.Redirect(w, r, cleanURL.RequestURI(), http.StatusSeeOther)
-	return true
 }
 
 func (s *Server) uiAuthError(w http.ResponseWriter, r *http.Request, status int, message string) {

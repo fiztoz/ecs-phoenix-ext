@@ -7,7 +7,6 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -318,110 +317,31 @@ func TestAuthenticationFailsClosedByDefault(t *testing.T) {
 	}
 }
 
-// The Phoenix iframe flow: the gated /frame redirect arrives once with the
-// credential in the query, and every later navigation (wallboard link, form
-// POST) must keep working off the exchanged session cookie alone.
+// The independently authenticated ingress presents a bearer credential only
+// in the header. Clean follow-up navigation can use the scoped session cookie.
 func TestUITokenCookieExchange(t *testing.T) {
-	s := newTestServer(t, goodSnapshot(), store.NewMem(), "test-ui-value")
+	s := newTestServer(t, goodSnapshot(), store.NewMem(), t.Name())
 	h := s.Handler()
-
-	// Hand-off: ui_token authenticates, sets the cookie, and redirects to the
-	// same path without retaining the token or dropping unrelated parameters.
-	rr := httptest.NewRecorder()
-	h.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/?ui_token=test-ui-value&view=compact", nil))
-	if rr.Code != http.StatusSeeOther {
-		t.Fatalf("ui_token hand-off = %d, want 303", rr.Code)
+	session := sessionCookieFromHandOff(t, s)
+	if !session.HttpOnly || !session.Secure || session.SameSite != http.SameSiteLaxMode {
+		t.Fatal("session cookie missing required protection")
 	}
-	if got := rr.Header().Get("Location"); got != "/?view=compact" {
-		t.Fatalf("ui_token hand-off Location = %q, want %q", got, "/?view=compact")
-	}
-	var session *http.Cookie
-	for _, c := range rr.Result().Cookies() {
-		if c.Name == "ecs_ui_session" {
-			session = c
-		}
-	}
-	if session == nil {
-		t.Fatal("hand-off did not set the ecs_ui_session cookie")
-	}
-	if !session.HttpOnly {
-		t.Error("session cookie must be HttpOnly")
-	}
-	if !session.Secure {
-		t.Error("session cookie must be Secure")
-	}
-	if session.SameSite != http.SameSiteLaxMode {
-		t.Errorf("session cookie SameSite = %v, want Lax", session.SameSite)
-	}
-
-	// Following the redirect with only the new cookie renders the dashboard.
-	req := httptest.NewRequest(http.MethodGet, rr.Header().Get("Location"), nil)
-	req.AddCookie(session)
-	rr = httptest.NewRecorder()
-	h.ServeHTTP(rr, req)
-	if rr.Code != http.StatusOK {
-		t.Fatalf("clean hand-off target = %d, want 200", rr.Code)
-	}
-
-	// Follow-up navigation with ONLY the cookie — no token in the URL.
-	for _, path := range []string{"/", "/wallboard", "/api/buckets"} {
-		req = httptest.NewRequest(http.MethodGet, path, nil)
+	for _, path := range []string{"/?view=compact", "/wallboard", "/api/buckets"} {
+		req := httptest.NewRequest(http.MethodGet, path, nil)
 		req.AddCookie(session)
-		rr = httptest.NewRecorder()
+		rr := httptest.NewRecorder()
 		h.ServeHTTP(rr, req)
 		if rr.Code != http.StatusOK {
 			t.Errorf("cookie-authenticated GET %s = %d, want 200", path, rr.Code)
 		}
 	}
 
-	// A repeated launch is also cleaned when the browser already has a valid
-	// session cookie; the cookie fast path must not retain the query token.
-	req = httptest.NewRequest(http.MethodGet, "/?ui_token=test-ui-value&view=compact", nil)
-	req.AddCookie(session)
-	rr = httptest.NewRecorder()
-	h.ServeHTTP(rr, req)
-	if rr.Code != http.StatusSeeOther || rr.Header().Get("Location") != "/?view=compact" {
-		t.Errorf("cookie-authenticated hand-off = %d Location %q, want 303 and clean URL",
-			rr.Code, rr.Header().Get("Location"))
-	}
-
-	// A wrong cookie value is rejected.
-	req = httptest.NewRequest(http.MethodGet, "/api/buckets", nil)
-	req.AddCookie(&http.Cookie{Name: "ecs_ui_session", Value: "wrong"})
-	rr = httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/api/buckets", nil)
+	req.AddCookie(&http.Cookie{Name: uiCookieName, Value: "wrong"})
+	rr := httptest.NewRecorder()
 	h.ServeHTTP(rr, req)
 	if rr.Code != http.StatusUnauthorized {
 		t.Errorf("wrong cookie = %d, want 401", rr.Code)
-	}
-
-	// Bearer hand-off also sets the cookie.
-	req = httptest.NewRequest(http.MethodGet, "/", nil)
-	req.Header.Set("Authorization", "Bearer test-ui-value")
-	rr = httptest.NewRecorder()
-	h.ServeHTTP(rr, req)
-	if rr.Code != http.StatusOK {
-		t.Fatalf("bearer hand-off = %d, want 200", rr.Code)
-	}
-	found := false
-	for _, c := range rr.Result().Cookies() {
-		if c.Name == "ecs_ui_session" {
-			found = true
-		}
-	}
-	if !found {
-		t.Error("bearer hand-off did not set the session cookie")
-	}
-}
-
-func TestUITokenRedirectRemovesEquivalentQueryKeys(t *testing.T) {
-	s := newTestServer(t, goodSnapshot(), store.NewMem(), t.Name())
-	for _, key := range []string{"ui_token", "%75i_token"} {
-		query := key + "=" + url.QueryEscape(s.deps.UIToken) + "&view=compact&ui_token=unused"
-		rr := httptest.NewRecorder()
-		s.Handler().ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/wallboard?"+query, nil))
-		if rr.Code != http.StatusSeeOther || rr.Header().Get("Location") != "/wallboard?view=compact" {
-			t.Errorf("handoff using %s: got %d; want 303 to the clean wallboard URL", key, rr.Code)
-		}
 	}
 }
 
@@ -440,17 +360,16 @@ func TestUITokenCookieNotSetWhenOpen(t *testing.T) {
 	}
 }
 
-// sessionCookieFromHandOff performs the one-time hand-off, deriving the
-// parameter value from the configured deps field (never a literal), and
-// returns the issued session cookie.
+// sessionCookieFromHandOff performs the ingress bearer exchange and returns
+// the issued cookie without putting the bearer credential in the URL.
 func sessionCookieFromHandOff(t *testing.T, s *Server) *http.Cookie {
 	t.Helper()
-	q := url.Values{}
-	q.Set("ui_token", s.deps.UIToken)
+	req := httptest.NewRequest(http.MethodGet, "/?view=compact", nil)
+	req.Header.Set("Authorization", "Bearer "+s.deps.UIToken)
 	rr := httptest.NewRecorder()
-	s.Handler().ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/?"+q.Encode(), nil))
-	if rr.Code != http.StatusSeeOther {
-		t.Fatalf("hand-off = %d, want 303", rr.Code)
+	s.Handler().ServeHTTP(rr, req)
+	if rr.Code != http.StatusOK || rr.Header().Get("Location") != "" {
+		t.Fatalf("clean ingress hand-off = %d, want 200 without redirect", rr.Code)
 	}
 	for _, c := range rr.Result().Cookies() {
 		if c.Name == "ecs_ui_session" {

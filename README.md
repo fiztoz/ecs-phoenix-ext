@@ -253,8 +253,13 @@ session or the request to carry credentials accepted by ECS.
 With `UI_TOKEN` configured, an HTTPS dashboard request authenticated with
 `Authorization: Bearer …` establishes the `ecs_ui_session` cookie. Its
 opaque ID is stored in memory on the issuing replica. Authenticate again after
-a restart. The extension still accepts the query-token handoff from older
-Phoenix installations and redirects those requests to a clean URL.
+a restart. Have an authenticated ingress inject the bearer header from a
+server-side Secret, never from a browser URL. Legacy `ui_token` bookmarks and
+links from old Phoenix installations must migrate to clean URLs and independent
+ingress authentication, or upgrade both sides and enable `ticket-v1`. Reusable
+credentials in URLs or form bodies are no longer accepted. A credential in the
+query receives `400` without a redirect or session. Rotate any reusable
+credential previously put in a URL.
 
 For the sidebar tab icon, Phoenix can use `{base}/icon.svg` — a
 stroke-drawn `currentColor` bucket with fill level, so it adapts to light

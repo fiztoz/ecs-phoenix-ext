@@ -95,7 +95,7 @@ func TestUIAcceptsPhoenixIdentity(t *testing.T) {
 	}
 }
 
-func TestUIHandoffCleansURLWithPhoenixIdentity(t *testing.T) {
+func TestUIRejectsURLCredentialEvenWithPhoenixIdentity(t *testing.T) {
 	s := newIdentityServer(t, "", true, false)
 	req := httptest.NewRequest(http.MethodGet, "/storage/wallboard?view=compact", nil)
 	query := req.URL.Query()
@@ -104,8 +104,8 @@ func TestUIHandoffCleansURLWithPhoenixIdentity(t *testing.T) {
 	req.Header.Set(identity.Header, phoenixToken(identity.ScopeRead))
 	rr := httptest.NewRecorder()
 	s.Handler().ServeHTTP(rr, req)
-	if rr.Code != http.StatusSeeOther || rr.Header().Get("Location") != "/storage/wallboard?view=compact" {
-		t.Errorf("authenticated handoff: got %d; want 303 to the clean wallboard URL", rr.Code)
+	if rr.Code != http.StatusBadRequest || rr.Header().Get("Location") != "" {
+		t.Errorf("authenticated request containing a URL credential: got %d; want 400 without redirect", rr.Code)
 	}
 	if len(rr.Result().Cookies()) != 0 {
 		t.Error("identity-authenticated navigation should not issue a UI session")
