@@ -4,7 +4,7 @@ Custom Uptime Phoenix extension: Dell ECS storage usage dashboard /
 wallboard. Phoenix core stays health-only for S3; ECS metering lives here,
 in its own image.
 
-- Go 1.25+, `CGO_ENABLED=0`, stdlib `net/http`, server-rendered templates.
+- Go 1.27.5+, `CGO_ENABLED=0`, stdlib `net/http`, server-rendered templates.
 - Polls `GET /object/billing/namespace/{ns}/info?include_bucket_detail=true&sizeunit=KB`
   (source of truth for usage) plus, best-effort per poll:
   `GET /object/bucket?namespace={ns}` (per-bucket block_size / notification_size)
@@ -434,7 +434,7 @@ docker pull ghcr.io/fiztoz/ecs-phoenix-ext:dev
 ```
 
 Final image is distroless static, non-root, read-only root fs. Build image
-is `golang:1.25-alpine` (Go ≥ 1.25 is required by CGO-free
+is `golang:1.27.5-alpine` (Go ≥ 1.25 is required by CGO-free
 `modernc.org/sqlite`).
 
 ## Fixtures
