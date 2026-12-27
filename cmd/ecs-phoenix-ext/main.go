@@ -85,12 +85,7 @@ func run() error {
 		return err
 	}
 
-	httpServer := &http.Server{
-		Addr:              cfg.ListenAddr,
-		Handler:           srv.Handler(),
-		ReadHeaderTimeout: 10 * time.Second,
-		ReadTimeout:       30 * time.Second,
-	}
+	httpServer := newNetHTTPServer(cfg.ListenAddr, srv.Handler())
 	httpErr := make(chan error, 1)
 	go func() {
 		log.Info("ecs-phoenix-ext listening", "addr", cfg.ListenAddr, "base_path", cfg.BasePath)

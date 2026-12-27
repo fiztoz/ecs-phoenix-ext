@@ -1,7 +1,6 @@
 # syntax=docker/dockerfile:1
-# NOTE: docs sketched golang:1.23-alpine, but modernc.org/sqlite (CGO-free)
-# requires Go >= 1.25, hence 1.25-alpine here.
-FROM golang:1.25-alpine AS build
+# modernc.org/sqlite (CGO-free) requires Go >= 1.25.
+FROM golang:1.27.5-alpine AS build
 WORKDIR /src
 ENV CGO_ENABLED=0
 COPY go.mod go.sum ./
