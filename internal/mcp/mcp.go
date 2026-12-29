@@ -160,8 +160,8 @@ func (s *Server) toolTable() []toolSpec {
 			addTool(s, srv, who, &mcp.Tool{
 				Name:  "ecs_namespace_summary",
 				Title: "ECS namespace summary",
-				Description: "Namespace-level storage usage, ECS-native namespace quota, poll health and bucket roll-up counts " +
-					"(at quota, confirmed over quota, stale, hot). Start here.",
+				Description: "Namespace-level storage usage, ECS-native namespace quota, sum of bucket quotas, poll health " +
+					"and bucket roll-up counts (at quota, confirmed over quota, stale, hot). Start here.",
 			}, func(context.Context, noArgs) (ops.NamespaceSummary, error) {
 				return s.ops.Namespace(), nil
 			})

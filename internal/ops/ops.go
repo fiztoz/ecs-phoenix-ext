@@ -115,11 +115,14 @@ type Summary struct {
 	NamespaceDefaultBlock       *int64     `json:"namespace_default_block_size"`
 	NamespaceBlockSize          *int64     `json:"namespace_block_size"`
 	NamespaceNotificationSize   *int64     `json:"namespace_notification_size"`
-	NamespaceAtQuota            bool       `json:"namespace_at_quota"`
-	NamespaceConfirmedOver      bool       `json:"namespace_confirmed_over"`
-	StaleAfterSeconds           int64      `json:"stale_after_seconds"`
-	ActivityWindowSeconds       int64      `json:"activity_window_seconds"`
-	HotBuckets                  int        `json:"hot_buckets"`
+	// BucketQuotaTotalBytes is the sum of the Block Access thresholds of the
+	// buckets currently in the namespace; unlimited buckets add nothing.
+	BucketQuotaTotalBytes  int64 `json:"bucket_quota_total_bytes"`
+	NamespaceAtQuota       bool  `json:"namespace_at_quota"`
+	NamespaceConfirmedOver bool  `json:"namespace_confirmed_over"`
+	StaleAfterSeconds      int64 `json:"stale_after_seconds"`
+	ActivityWindowSeconds  int64 `json:"activity_window_seconds"`
+	HotBuckets             int   `json:"hot_buckets"`
 }
 
 // Report is the full namespace view: the /api/buckets wire shape.
@@ -414,6 +417,7 @@ func (s *Service) summary(snap poller.Snapshot) Summary {
 		NamespaceDefaultBlock:     snap.NamespaceDefaultBlock,
 		NamespaceBlockSize:        snap.NamespaceBlockSize,
 		NamespaceNotificationSize: snap.NamespaceNotificationSize,
+		BucketQuotaTotalBytes:     snap.BucketQuotaTotalBytes(),
 		NamespaceAtQuota:          snap.NamespaceAtQuota,
 		NamespaceConfirmedOver:    snap.NamespaceConfirmedOver,
 		StaleAfterSeconds:         int64(s.Snapshots.StaleThreshold().Seconds()),

@@ -255,6 +255,7 @@
     {{else}}
     <div><div class="k">Namespace quota</div><div class="v tnum">Unlimited</div></div>
     {{end}}
+    <div><div class="k" title="Sum of the ECS Block Access thresholds across the buckets currently in this namespace; unlimited buckets add nothing">Bucket quota sum</div><div class="v tnum">{{.BucketQuotaTotal}}</div></div>
     {{if .HasDefaultBlock}}
     <div><div class="k">Default block</div><div class="v tnum">{{.NamespaceDefaultBlock}}</div></div>
     {{end}}

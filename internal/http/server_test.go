@@ -83,7 +83,7 @@ func TestAPIBucketsWireShape(t *testing.T) {
 		t.Fatalf("invalid JSON: %v", err)
 	}
 	for _, key := range []string{"namespace", "polled_at", "poll_ok", "last_error",
-		"namespace_used_bytes", "namespace_objects", "stale_after_seconds", "buckets"} {
+		"namespace_used_bytes", "namespace_objects", "bucket_quota_total_bytes", "stale_after_seconds", "buckets"} {
 		if _, ok := body[key]; !ok {
 			t.Errorf("missing snake_case key %q", key)
 		}
@@ -571,6 +571,36 @@ func TestDashboardUnlimitedQuotaOff(t *testing.T) {
 	wb := rr2.Body.String()
 	if !strings.Contains(wb, "unlimited quota") || !strings.Contains(wb, "Unlimited") {
 		t.Error("wallboard must label quota-off buckets unlimited")
+	}
+}
+
+func TestDashboardBucketQuotaSum(t *testing.T) {
+	q2 := int64(214748364800)
+	snap := goodSnapshot()
+	snap.Buckets = append(snap.Buckets, poller.BucketState{
+		Name: "second-bkt", Namespace: "prod-ns", UsedBytes: 1, QuotaBytes: &q2,
+	}, poller.BucketState{Name: "unlimited-bkt", Namespace: "prod-ns", UsedBytes: 1})
+	s := newTestServer(t, snap, store.NewMem(), "")
+	for _, tc := range []struct{ path, want string }{
+		{"/", "Bucket quota sum"},
+		{"/wallboard", "Bucket quota sum"},
+	} {
+		rr := httptest.NewRecorder()
+		s.Handler().ServeHTTP(rr, httptest.NewRequest(http.MethodGet, tc.path, nil))
+		body := rr.Body.String()
+		if !strings.Contains(body, tc.want) || !strings.Contains(body, "300.00 GiB") {
+			t.Errorf("%s missing bucket quota sum 300.00 GiB", tc.path)
+		}
+	}
+
+	rr := httptest.NewRecorder()
+	s.Handler().ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/api/buckets", nil))
+	var body map[string]any
+	if err := json.Unmarshal(rr.Body.Bytes(), &body); err != nil {
+		t.Fatalf("invalid JSON: %v", err)
+	}
+	if got := body["bucket_quota_total_bytes"]; got != float64(322122547200) {
+		t.Errorf("bucket_quota_total_bytes = %v, want 322122547200", got)
 	}
 }
 
