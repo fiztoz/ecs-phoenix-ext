@@ -12,7 +12,7 @@ import (
 	"github.com/fiztoz/ecs-phoenix-ext/internal/store"
 )
 
-// version is stamped at build time: -ldflags "-X main.version=0.5.0".
+// version is stamped at build time: -ldflags "-X main.version=0.6.0".
 var version = "dev"
 
 const (

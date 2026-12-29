@@ -66,6 +66,7 @@ type dashboardData struct {
 	HasDefaultBlock        bool
 	NamespaceBlock         string
 	HasNamespaceBlock      bool
+	BucketQuotaTotal       string
 	NamespaceNotify        string
 	HasNamespaceNotify     bool
 	Buckets                []bucketView
@@ -111,6 +112,7 @@ func (s *Server) buildDashboard(r *http.Request) dashboardData {
 		NamespaceUsed:      HumanBytes(snap.NamespaceBytes),
 		NamespaceUsedBytes: snap.NamespaceBytes,
 		NamespaceObjects:   snap.NamespaceObjects,
+		BucketQuotaTotal:   HumanBytes(snap.BucketQuotaTotalBytes()),
 		Flash:              r.URL.Query().Get("msg"),
 		ActivityWindow:     shortDuration(snap.ActivityWindow),
 		API: apiGuide{

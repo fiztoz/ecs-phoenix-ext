@@ -22,7 +22,10 @@ in its own image.
   inventory poll) with 2-sample hysteresis before `/health/quota` goes 503.
   Namespace quota is also ECS-native now (the namespace-level `blockSize`
   threshold from `GET /object/namespaces/namespace/{ns}`). Quota-off buckets
-  and namespaces show Unlimited; no quotas are operator-set in this tool.
+  and namespaces show Unlimited; no quotas are operator-set in this tool. The
+  dashboard and wallboard also show the **bucket quota sum** — the total of
+  the Block Access thresholds requested by the buckets currently in the
+  namespace (unlimited buckets add nothing).
 
 ## Dashboard columns (necessary only)
 
@@ -223,7 +226,7 @@ extensions:
   - id: ecs-phoenix-ext
     title: Storage
     path: /storage
-    image: ghcr.io/fiztoz/ecs-phoenix-ext:0.5.0
+    image: ghcr.io/fiztoz/ecs-phoenix-ext:0.6.0
     port: 80
     readinessPath: /health/live
     database:
@@ -334,7 +337,7 @@ its own named endpoint, MCP tool and scope.
 | Route | Returns |
 |---|---|
 | `GET {base}/api/v1/whoami` | the resolved caller: `subject`, `kind`, `scopes` |
-| `GET {base}/api/v1/namespace` | namespace usage, quota, poll health, roll-ups (`bucket_count`, `at_quota_buckets`, `confirmed_over_buckets`, `stale_buckets`, `hot_buckets`) |
+| `GET {base}/api/v1/namespace` | namespace usage, quota, bucket quota sum (`bucket_quota_total_bytes`), poll health, roll-ups (`bucket_count`, `at_quota_buckets`, `confirmed_over_buckets`, `stale_buckets`, `hot_buckets`) |
 | `GET {base}/api/v1/buckets` | buckets; query `sort` (`name`·`used`·`objects`·`used_percent`·`activity`), `prefix`, `at_quota=true`, `hot=true`, `limit` (1–1000). `total`/`truncated` tell a short page from a cut one |
 | `GET {base}/api/v1/buckets/{bucket}` | one bucket (404 when unknown) |
 | `GET {base}/api/v1/buckets/{bucket}/activity` | hourly derived activity; query `hours` (1–2160, default 24). Only measured hours are listed |
@@ -416,11 +419,11 @@ GHCR on every push to `main` and on version tags:
 | Ref | Tags |
 |---|---|
 | `main` | `:dev`, `:sha-<short>` |
-| `v0.5.0` | `:0.5.0`, `:0.5`, `:latest` |
+| `v0.6.0` | `:0.6.0`, `:0.6`, `:latest` |
 
 ```bash
-git tag v0.5.0
-git push origin v0.5.0
+git tag v0.6.0
+git push origin v0.6.0
 ```
 
 After the first successful publish, make the package public once:

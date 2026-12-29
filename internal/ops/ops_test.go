@@ -105,6 +105,18 @@ func TestNamespaceRollups(t *testing.T) {
 	}
 }
 
+func TestBucketQuotaTotal(t *testing.T) {
+	q1, q2 := int64(1000), int64(2500)
+	s := testService(t, nil)
+	snap := s.Snapshots.Snapshot()
+	snap.Buckets[0].QuotaBytes = &q1
+	snap.Buckets[2].QuotaBytes = &q2
+	s = &Service{DefaultNamespace: "prod-ns", Snapshots: fakeSnap{snap}, Store: store.NewMem()}
+	if got := s.Namespace().BucketQuotaTotalBytes; got != 3500 {
+		t.Fatalf("bucket_quota_total_bytes = %d, want 3500", got)
+	}
+}
+
 type historyStore struct {
 	store.Store
 	namespaceCalls int

@@ -42,6 +42,7 @@ type wallboardData struct {
 	HasDefaultBlock        bool
 	NamespaceBlock         string
 	HasNamespaceBlock      bool
+	BucketQuotaTotal       string
 	NamespaceNotify        string
 	HasNamespaceNotify     bool
 	Buckets                []bucketView
@@ -71,6 +72,7 @@ func (s *Server) handleWallboard(w http.ResponseWriter, r *http.Request) {
 		NamespaceUsed:      HumanBytes(snap.NamespaceBytes),
 		NamespaceUsedBytes: snap.NamespaceBytes,
 		NamespaceObjects:   snap.NamespaceObjects,
+		BucketQuotaTotal:   HumanBytes(snap.BucketQuotaTotalBytes()),
 		ActivityWindow:     shortDuration(snap.ActivityWindow),
 	}
 	if !snap.NamespaceUptodateTill.IsZero() {

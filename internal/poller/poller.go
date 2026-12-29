@@ -51,6 +51,20 @@ type BucketState struct {
 	Activity Activity
 }
 
+// BucketQuotaTotalBytes returns the sum of the ECS Block Access thresholds
+// across the buckets currently in the snapshot. Unlimited buckets contribute
+// nothing. It is the namespace's total requested bucket quota, not the
+// namespace-level threshold.
+func (s Snapshot) BucketQuotaTotalBytes() int64 {
+	var total int64
+	for _, b := range s.Buckets {
+		if b.QuotaBytes != nil {
+			total += *b.QuotaBytes
+		}
+	}
+	return total
+}
+
 // Snapshot is the poller's last observation.
 type Snapshot struct {
 	Namespace        string
