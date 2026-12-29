@@ -226,7 +226,7 @@ extensions:
   - id: ecs-phoenix-ext
     title: Storage
     path: /storage
-    image: ghcr.io/fiztoz/ecs-phoenix-ext:0.5.0
+    image: ghcr.io/fiztoz/ecs-phoenix-ext:0.6.0
     port: 80
     readinessPath: /health/live
     database:
@@ -419,11 +419,11 @@ GHCR on every push to `main` and on version tags:
 | Ref | Tags |
 |---|---|
 | `main` | `:dev`, `:sha-<short>` |
-| `v0.5.0` | `:0.5.0`, `:0.5`, `:latest` |
+| `v0.6.0` | `:0.6.0`, `:0.6`, `:latest` |
 
 ```bash
-git tag v0.5.0
-git push origin v0.5.0
+git tag v0.6.0
+git push origin v0.6.0
 ```
 
 After the first successful publish, make the package public once:
